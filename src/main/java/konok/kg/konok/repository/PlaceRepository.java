@@ -1,8 +1,14 @@
 package konok.kg.konok.repository;
 
 import konok.kg.konok.entity.Place;
+import konok.kg.konok.entity.Region;
 import org.springframework.data.jpa.repository.JpaRepository;
 
-/** Готовые методы save, findById, findAll, count... Свои запросы добавим по мере надобности. */
+import java.util.List;
+
 public interface PlaceRepository extends JpaRepository<Place, Long> {
+
+    List<Place> findAllByOrderByIdAsc();
+
+    List<Place> findByRegionOrderByIdAsc(Region region);
 }

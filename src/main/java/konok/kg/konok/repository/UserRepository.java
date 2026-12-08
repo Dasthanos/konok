@@ -3,6 +3,10 @@ package konok.kg.konok.repository;
 import konok.kg.konok.entity.User;
 import org.springframework.data.jpa.repository.JpaRepository;
 
-/** Готовые методы save, findById, findAll, count... Свои запросы добавим по мере надобности. */
+import java.util.Optional;
+
 public interface UserRepository extends JpaRepository<User, Long> {
+
+    /** Spring сам сгенерирует SQL по имени метода: ... where lower(email) = lower(?) */
+    Optional<User> findByEmailIgnoreCase(String email);
 }
