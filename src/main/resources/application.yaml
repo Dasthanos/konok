@@ -1,0 +1,30 @@
+spring:
+  application:
+    name: Konok
+  # Локально переменные берутся из файла .env в корне проекта.
+  # На Render их задают в настройках сервиса (Environment).
+  config:
+    import: optional:file:.env[.properties]
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 5
+  jpa:
+    hibernate:
+      # Hibernate сам создаёт и обновляет таблицы по сущностям (для MVP достаточно)
+      ddl-auto: update
+    open-in-view: false
+
+server:
+  # Render передаёт порт в переменной PORT, локально будет 8080
+  port: ${PORT:8080}
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+ai:
+  api-key: ${AI_API_KEY:}
+  model: ${AI_MODEL:gemini-3.5-flash-lite}
