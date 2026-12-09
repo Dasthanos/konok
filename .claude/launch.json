@@ -4,14 +4,34 @@
     {
       "name": "konok-api",
       "runtimeExecutable": "./mvnw",
-      "runtimeArgs": ["spring-boot:run"],
+      "runtimeArgs": [
+        "spring-boot:run"
+      ],
       "port": 8080
     },
     {
       "name": "konok-jar-render",
       "runtimeExecutable": "env",
-      "runtimeArgs": ["PORT=10000", "java", "-XX:MaxRAM=512m", "-XX:MaxRAMPercentage=70", "-XX:+UseSerialGC", "-jar", "target/Konok-0.0.1-SNAPSHOT.jar"],
+      "runtimeArgs": [
+        "PORT=10000",
+        "java",
+        "-XX:MaxRAM=512m",
+        "-XX:MaxRAMPercentage=70",
+        "-XX:+UseSerialGC",
+        "-jar",
+        "target/Konok-0.0.1-SNAPSHOT.jar"
+      ],
       "port": 10000
+    },
+    {
+      "name": "konok-api-noai",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "AI_API_KEY=",
+        "./mvnw",
+        "spring-boot:run"
+      ],
+      "port": 8080
     }
   ]
 }
