@@ -39,6 +39,8 @@ public class MatchService {
 
     private static final int DEFAULT_DAYS = 3;
     private static final int MAX_REASON_LENGTH = 500;
+    /** Для ранжирования даём модели немного подумать: с MINIMAL она иногда возвращает пустые reason. */
+    private static final String RANK_THINKING = "LOW";
     static final String NO_GUIDES_MESSAGE = "Нет гидов в бюджете. Попробуйте увеличить бюджет или убрать регион.";
 
     private static final String PARSE_PROMPT = """
@@ -92,8 +94,7 @@ public class MatchService {
             Для каждого гида напиши reason: 1–2 коротких предложения, почему он подходит именно под этот запрос.
             Опирайся только на данные гида из списка (description, specialties, languages, rating, totalPrice).
             Ничего не придумывай: ни опыт, ни маршруты, ни цены, которых нет в данных.
-            Пиши reason на том же языке, на котором написан request.
-            Не пиши коды вроде trekking или eagle_hunting: называй интересы обычными словами на языке запроса.
+            Не пиши коды вроде trekking или eagle_hunting: называй интересы обычными словами.
             guideId бери только из списка.
             """;
 
@@ -108,7 +109,8 @@ public class MatchService {
                     "type": "object",
                     "properties": {
                       "guideId": {"type": "integer", "enum": %s},
-                      "reason":  {"type": "string"}
+                      "reason":  {"type": "string",
+                                  "description": "1-2 sentences: why this guide fits the request. Never empty."}
                     },
                     "required": ["guideId", "reason"]
                   }
@@ -234,7 +236,16 @@ public class MatchService {
                 .toList());
 
         List<Long> ids = candidates.stream().map(GuideDto::id).toList();
-        JsonNode json = gemini.generateJson(RANK_PROMPT, toJson(input), RANK_SCHEMA_TEMPLATE.formatted(ids));
+        String prompt = RANK_PROMPT + "\n" + languageRule(text);
+        String userText = toJson(input);
+        String schema = RANK_SCHEMA_TEMPLATE.formatted(ids);
+        JsonNode json = gemini.generateJson(prompt, userText, schema, RANK_THINKING);
+
+        // Иногда (~1 раз из 6) модель возвращает правильные id, но reason = "" у всех. Переспрашиваем один раз.
+        if (allReasonsEmpty(json)) {
+            log.info("match: AI вернул пустые объяснения, спрашиваем ещё раз");
+            json = gemini.generateJson(prompt, userText, schema, RANK_THINKING);
+        }
 
         // Берём гидов в порядке AI. remove() отбрасывает чужие id и повторы.
         Map<Long, GuideDto> left = new LinkedHashMap<>();
@@ -261,6 +272,29 @@ public class MatchService {
             left.values().forEach(g -> result.add(matched(g, params, templateReason(g, params))));
         }
         return result;
+    }
+
+    private static boolean allReasonsEmpty(JsonNode json) {
+        for (JsonNode item : json.path("ranking")) {
+            if (!item.path("reason").asText("").isBlank()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Правило языка для объяснений. Описания гидов на русском, и на расплывчатое
+     * «пиши на языке запроса» модель иногда отвечает по-русски на английский текст.
+     * Поэтому называем язык прямо: есть кириллица — русский, нет — английский.
+     */
+    private static String languageRule(String text) {
+        boolean hasCyrillic = text.codePoints()
+                .anyMatch(cp -> Character.UnicodeBlock.of(cp) == Character.UnicodeBlock.CYRILLIC);
+        return hasCyrillic
+                ? "Все reason пиши на русском языке."
+                : "All reason texts MUST be written in English, even though the guide data is in Russian. "
+                  + "Write guide names in Latin letters.";
     }
 
     /** Запасной режим: сначала больше совпавших интересов, потом выше рейтинг. */

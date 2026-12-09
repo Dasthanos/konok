@@ -73,6 +73,15 @@ public class GeminiClient {
      * @throws AiException если AI недоступен или ответил не по схеме
      */
     public JsonNode generateJson(String systemPrompt, String userText, String jsonSchema) {
+        // MINIMAL: модель почти не «размышляет», отвечает быстрее (~0,7 с вместо ~1,1 с)
+        return generateJson(systemPrompt, userText, jsonSchema, "MINIMAL");
+    }
+
+    /**
+     * То же, но с выбором, сколько модели «размышлять» перед ответом:
+     * MINIMAL (быстрее всего), LOW, MEDIUM, HIGH. Больше размышлений — точнее, но дольше.
+     */
+    public JsonNode generateJson(String systemPrompt, String userText, String jsonSchema, String thinkingLevel) {
         if (!isEnabled()) {
             throw new AiException("AI выключен: не задан AI_API_KEY");
         }
@@ -85,8 +94,7 @@ public class GeminiClient {
                 "generationConfig", Map.of(
                         "responseMimeType", "application/json",
                         "responseJsonSchema", parseJson(jsonSchema, "схема ответа"),
-                        // MINIMAL: модель почти не «размышляет», отвечает быстрее (~0,7 с вместо ~1,1 с)
-                        "thinkingConfig", Map.of("thinkingLevel", "MINIMAL")));
+                        "thinkingConfig", Map.of("thinkingLevel", thinkingLevel)));
 
         long started = System.currentTimeMillis();
         JsonNode response;
