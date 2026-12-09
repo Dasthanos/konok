@@ -6,6 +6,7 @@ import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
 
 import java.util.List;
+import java.util.Optional;
 
 public interface GuideProfileRepository extends JpaRepository<GuideProfile, Long> {
 
@@ -31,4 +32,8 @@ public interface GuideProfileRepository extends JpaRepository<GuideProfile, Long
     /** То же, но только в одной области. */
     @EntityGraph(attributePaths = "user")
     List<GuideProfile> findTop10ByRegionAndPricePerDayLessThanEqualOrderByRatingDesc(Region region, int maxPricePerDay);
+
+    /** Профиль гида по id его пользователя (из заголовка X-User-Id). */
+    @EntityGraph(attributePaths = "user")
+    Optional<GuideProfile> findByUserId(Long userId);
 }
