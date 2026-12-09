@@ -28,8 +28,8 @@ import java.util.Map;
  * 2. SQL отбирает гидов: pricePerDay * days <= budget и нужная область (до 10, по рейтингу).
  * 3. AI ранжирует ТОЛЬКО этих гидов и пишет, почему каждый подходит.
  *
- * Если AI недоступен на шаге 1 или 3, работает запасной режим:
- * разбор регулярками (FallbackParser) и сортировка по совпадению интересов и рейтингу.
+ * Шаг 1 делает TripParamsParser (общий с маршрутом /api/self-trip).
+ * Если AI недоступен, работает запасной режим: разбор регулярками и сортировка по интересам и рейтингу.
  * Транзакцию не держим: гиды грузятся одним запросом, а AI отвечает секунды.
  */
 @Slf4j
@@ -42,47 +42,6 @@ public class MatchService {
     /** Для ранжирования даём модели немного подумать: с MINIMAL она иногда возвращает пустые reason. */
     private static final String RANK_THINKING = "LOW";
     static final String NO_GUIDES_MESSAGE = "Нет гидов в бюджете. Попробуйте увеличить бюджет или убрать регион.";
-
-    private static final String PARSE_PROMPT = """
-            Ты разбираешь запрос туриста о поездке по Кыргызстану в параметры. Верни JSON строго по схеме.
-
-            days — сколько дней длится поездка. «неделя» = 7. Если срок не указан, null.
-            budget — общий бюджет в долларах США, целое число. Ставь ТОЛЬКО если в тексте есть конкретная сумма.
-              Слова «дёшево», «недорого», «эконом», «cheap», «budget trip» — это НЕ сумма, тогда null. Никогда не придумывай сумму.
-            region — область Кыргызстана, один код. Ставь ТОЛЬКО если в тексте прямо названа область, город или место.
-              Общие слова «горы», «озеро», «природа», «палатки» без названия места — это НЕ область, тогда null. Не угадывай.
-              Места по областям:
-              ISSYK_KUL: Иссык-Куль, Каракол, Чолпон-Ата, Джети-Огуз, Бостери, каньон Сказка;
-              NARYN: Нарын, Сон-Куль, Кочкор, Таш-Рабат;
-              CHUY: Бишкек, Ала-Арча, башня Бурана;
-              TALAS: Талас;
-              JALAL_ABAD: Джалал-Абад, Арсланбоб, Сары-Челек;
-              OSH: Ош, Сулайман-Тоо, Узген, Алай, пик Ленина;
-              BATKEN: Баткен.
-            interests — только интересы, которые есть в тексте, коды из списка:
-              horses — лошади, конные прогулки; yurts — юрты, ночёвка в юрте; trekking — походы, треккинг;
-              lakes — озёра; mountains — горы, перевалы, ледники; culture — культура, традиции, кочевники;
-              history — история, древности, Шёлковый путь; food — еда, кухня; photo — фотография;
-              eagle_hunting — беркутчи, охота с птицами; jeep — джип-туры, внедорожники; ski — лыжи, сноуборд.
-            Ничего не придумывай: чего нет в тексте, того нет в ответе.
-            """;
-
-    private static final String PARSE_SCHEMA = """
-            {
-              "type": "object",
-              "properties": {
-                "days":   {"type": ["integer", "null"], "minimum": 1, "maximum": 30},
-                "budget": {"type": ["integer", "null"], "minimum": 1},
-                "region": {"type": ["string", "null"],
-                           "enum": ["CHUY", "ISSYK_KUL", "NARYN", "TALAS", "JALAL_ABAD", "OSH", "BATKEN", null]},
-                "interests": {"type": "array",
-                              "items": {"type": "string",
-                                        "enum": ["horses", "yurts", "trekking", "lakes", "mountains", "culture",
-                                                 "history", "food", "photo", "eagle_hunting", "jeep", "ski"]}}
-              },
-              "required": ["days", "budget", "region", "interests"]
-            }
-            """;
 
     private static final String RANK_PROMPT = """
             Ты помогаешь туристу выбрать местного гида в Кыргызстане.
@@ -121,30 +80,17 @@ public class MatchService {
             """;
 
     private final GeminiClient gemini;
-    private final FallbackParser fallbackParser;
+    private final TripParamsParser paramsParser;
     private final GuideProfileRepository guideRepository;
     private final ObjectMapper objectMapper;
 
     public MatchResponse match(String text) {
         long started = System.currentTimeMillis();
-        boolean aiAvailable = gemini.isEnabled();
 
-        // Шаг 1. Текст -> параметры
-        TripParams params = null;
-        if (aiAvailable) {
-            try {
-                params = parseWithAi(text);
-            } catch (AiException e) {
-                log.warn("match: AI-разбор не удался ({}), дальше без AI", e.getMessage());
-                aiAvailable = false; // не тратим время на второй вызов, если первый упал
-            }
-        }
-        if (params == null) {
-            params = fallbackParser.parse(text);
-        }
-        if (params.days() == null) {
-            params = params.withDays(DEFAULT_DAYS);
-        }
+        // Шаг 1. Текст -> параметры (AI или регулярки)
+        TripParamsParser.Result parsed = paramsParser.parse(text, DEFAULT_DAYS);
+        TripParams params = parsed.params();
+        boolean aiAvailable = parsed.aiWorked(); // если AI упал на разборе, второй вызов не делаем
 
         // Шаг 2. SQL-фильтр по бюджету и области
         List<GuideDto> candidates = findCandidates(params);
@@ -170,40 +116,6 @@ public class MatchService {
         log.info("match: {} -> {} гидов, режим {}, {} мс",
                 params, ranked.size(), aiAvailable ? "AI" : "без AI", System.currentTimeMillis() - started);
         return new MatchResponse(params, ranked, null);
-    }
-
-    // ---------- Шаг 1: разбор текста ----------
-
-    private TripParams parseWithAi(String text) {
-        JsonNode json = gemini.generateJson(PARSE_PROMPT, text, PARSE_SCHEMA);
-
-        // Модели доверяем, но проверяем: всё, что вне допустимых значений, считаем «не указано»
-        Integer days = intInRange(json.path("days"), 1, 30);
-        Integer budget = intInRange(json.path("budget"), 1, 1_000_000);
-        Region region = parseRegion(json.path("region"));
-        List<String> interests = new ArrayList<>();
-        json.path("interests").forEach(node -> interests.add(node.asText()));
-
-        return new TripParams(days, budget, region, Interests.clean(interests));
-    }
-
-    private static Integer intInRange(JsonNode node, int min, int max) {
-        if (!node.isNumber()) {
-            return null;
-        }
-        int value = node.asInt();
-        return value >= min && value <= max ? value : null;
-    }
-
-    private static Region parseRegion(JsonNode node) {
-        if (!node.isTextual()) {
-            return null;
-        }
-        try {
-            return Region.valueOf(node.asText());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
     }
 
     // ---------- Шаг 2: SQL ----------
@@ -289,9 +201,7 @@ public class MatchService {
      * Поэтому называем язык прямо: есть кириллица — русский, нет — английский.
      */
     private static String languageRule(String text) {
-        boolean hasCyrillic = text.codePoints()
-                .anyMatch(cp -> Character.UnicodeBlock.of(cp) == Character.UnicodeBlock.CYRILLIC);
-        return hasCyrillic
+        return TextLanguage.isRussian(text)
                 ? "Все reason пиши на русском языке."
                 : "All reason texts MUST be written in English, even though the guide data is in Russian. "
                   + "Write guide names in Latin letters.";

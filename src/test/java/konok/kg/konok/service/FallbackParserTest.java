@@ -51,6 +51,13 @@ class FallbackParserTest {
     }
 
     @Test
+    void weekendIsTwoDaysNotAWeek() {
+        assertThat(parser.parse("Weekend near Bishkek, history").days()).isEqualTo(2);
+        assertThat(parser.parse("На выходные в горы").days()).isEqualTo(2);
+        assertThat(parser.parse("2 weeks in Naryn").days()).isEqualTo(14);
+    }
+
+    @Test
     void oshAsAWord() {
         assertThat(parser.parse("2 дня в Оше").region()).isEqualTo(Region.OSH);
     }

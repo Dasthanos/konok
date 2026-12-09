@@ -24,8 +24,10 @@ public class FallbackParser {
 
     /** «5 дней», «3 дня», «7-дневный», «4 days» */
     private static final Pattern DAYS = Pattern.compile("(\\d{1,2})\\s*-?\\s*(?:дн|день|сут|day)", FLAGS);
-    /** «неделя», «2 недели», «a week» */
-    private static final Pattern WEEKS = Pattern.compile("(?:(\\d)\\s*)?(?:недел|week)", FLAGS);
+    /** «выходные», «на выходных», «weekend» = 2 дня */
+    private static final Pattern WEEKEND = Pattern.compile("выходн|weekend", FLAGS);
+    /** «неделя», «2 недели», «a week», но не «weekend» */
+    private static final Pattern WEEKS = Pattern.compile("(?:(\\d)\\s*)?(?:недел|week(?!end))", FLAGS);
     /** «$600», «$ 1 000», «$1,200» */
     private static final Pattern BUDGET_DOLLAR_FIRST = Pattern.compile("\\$\\s*(\\d+(?:[ ,]\\d{3})*)", FLAGS);
     /** «600$», «600 долларов», «600 usd», «600 dollars», «600 баксов» */
@@ -69,6 +71,9 @@ public class FallbackParser {
         Matcher m = DAYS.matcher(t);
         if (m.find()) {
             return validDays(Integer.parseInt(m.group(1)));
+        }
+        if (WEEKEND.matcher(t).find()) {
+            return 2;
         }
         Matcher w = WEEKS.matcher(t);
         if (w.find()) {
