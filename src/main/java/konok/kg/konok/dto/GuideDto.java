@@ -40,7 +40,7 @@ public record GuideDto(
                 splitCsv(g.getLanguages()),
                 g.getPricePerDay(),
                 g.getDescription(),
-                g.getRating(),
+                Math.round(g.getRating() * 10) / 10.0, // в базе точное среднее, наружу 4.808 -> 4.8
                 g.getReviewsCount(),
                 withPhone ? g.getPhone() : null
         );
