@@ -14,9 +14,15 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Один HTTP-запрос к Google Gemini, который возвращает JSON строго по нашей схеме.
@@ -27,6 +33,11 @@ import java.util.Map;
  *
  * Любая проблема (нет ключа, 429, таймаут, кривой JSON) превращается в AiException:
  * вызывающий сервис ловит её и переходит в запасной режим.
+ *
+ * Кэш: удачные ответы храним в памяти. Бесплатный тариф даёт всего 15 запросов в минуту,
+ * а на демо одни и те же кнопки-примеры жмут много раз. Ключ кэша — весь запрос целиком
+ * (промпт, текст, данные из базы, схема), поэтому устаревший ответ не вернётся:
+ * поменялась цена или рейтинг гида — поменялся и ключ.
  */
 @Slf4j
 @Component
@@ -35,6 +46,13 @@ public class GeminiClient {
     private static final String BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
     private static final int MAX_ATTEMPTS = 2;
     private static final long RETRY_DELAY_MS = 500;
+    private static final Duration CACHE_TTL = Duration.ofHours(6);
+    private static final int CACHE_MAX_ENTRIES = 500;
+
+    private record CachedAnswer(JsonNode json, Instant expiresAt) {
+    }
+
+    private final Map<String, CachedAnswer> cache = new ConcurrentHashMap<>();
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
@@ -82,8 +100,30 @@ public class GeminiClient {
      * MINIMAL (быстрее всего), LOW, MEDIUM, HIGH. Больше размышлений — точнее, но дольше.
      */
     public JsonNode generateJson(String systemPrompt, String userText, String jsonSchema, String thinkingLevel) {
+        return generate(systemPrompt, userText, jsonSchema, thinkingLevel, true);
+    }
+
+    /**
+     * Как generateJson, но мимо кэша. Нужен для повтора, когда прошлый ответ не подошёл
+     * (например, модель вернула пустые объяснения). Новый ответ заменит старый в кэше.
+     */
+    public JsonNode generateJsonFresh(String systemPrompt, String userText, String jsonSchema, String thinkingLevel) {
+        return generate(systemPrompt, userText, jsonSchema, thinkingLevel, false);
+    }
+
+    private JsonNode generate(String systemPrompt, String userText, String jsonSchema, String thinkingLevel,
+                              boolean useCache) {
         if (!isEnabled()) {
             throw new AiException("AI выключен: не задан AI_API_KEY");
+        }
+
+        String key = cacheKey(model, thinkingLevel, systemPrompt, userText, jsonSchema);
+        if (useCache) {
+            CachedAnswer hit = cache.get(key);
+            if (hit != null && hit.expiresAt().isAfter(Instant.now())) {
+                log.info("Gemini: ответ из кэша, запрос к AI не нужен");
+                return hit.json().deepCopy();
+            }
         }
 
         Map<String, Object> body = Map.of(
@@ -102,7 +142,15 @@ public class GeminiClient {
             response = postWithRetry(body);
         } catch (RestClientResponseException e) {
             // 400 — ошибка в запросе, 429 — лимит бесплатного тарифа, 5xx — проблемы у Google
-            log.warn("Gemini ответил HTTP {}: {}", e.getStatusCode().value(), shorten(e.getResponseBodyAsString()));
+            String errorBody = e.getResponseBodyAsString();
+            if (e.getStatusCode().value() == 429) {
+                // Google пишет, какой лимит кончился: «... limit: 15, model: ..., description: ... per minute ...»
+                int at = errorBody.indexOf("Quota exceeded");
+                log.warn("Gemini HTTP 429: кончился лимит бесплатного тарифа, работаем без AI. {}",
+                        shorten(at >= 0 ? errorBody.substring(at) : errorBody));
+            } else {
+                log.warn("Gemini ответил HTTP {}: {}", e.getStatusCode().value(), shorten(errorBody));
+            }
             throw new AiException("AI недоступен (HTTP " + e.getStatusCode().value() + ")", e);
         } catch (ResourceAccessException e) {
             log.warn("Gemini не ответил вовремя или нет сети: {}", e.getMessage());
@@ -115,7 +163,33 @@ public class GeminiClient {
         String text = extractText(response);
         JsonNode result = parseJson(stripCodeFence(text), "ответ AI");
         log.info("Gemini {} ответил за {} мс", model, System.currentTimeMillis() - started);
-        return result;
+        remember(key, result);
+        return result.deepCopy();
+    }
+
+    private void remember(String key, JsonNode json) {
+        if (cache.size() >= CACHE_MAX_ENTRIES) {
+            Instant now = Instant.now();
+            cache.values().removeIf(a -> a.expiresAt().isBefore(now));
+            if (cache.size() >= CACHE_MAX_ENTRIES) {
+                cache.clear(); // для MVP проще очистить всё, чем считать, какой ответ самый старый
+            }
+        }
+        cache.put(key, new CachedAnswer(json, Instant.now().plus(CACHE_TTL)));
+    }
+
+    /** SHA-256 от всех частей запроса: короткий ключ вместо длинных промптов. */
+    private static String cacheKey(String... parts) {
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            for (String part : parts) {
+                sha.update(part.getBytes(StandardCharsets.UTF_8));
+                sha.update((byte) 0); // разделитель, чтобы "ab"+"c" и "a"+"bc" дали разные ключи
+            }
+            return HexFormat.of().formatHex(sha.digest());
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 недоступен", e);
+        }
     }
 
     /**

@@ -156,7 +156,7 @@ public class MatchService {
         // Иногда (~1 раз из 6) модель возвращает правильные id, но reason = "" у всех. Переспрашиваем один раз.
         if (allReasonsEmpty(json)) {
             log.info("match: AI вернул пустые объяснения, спрашиваем ещё раз");
-            json = gemini.generateJson(prompt, userText, schema, RANK_THINKING);
+            json = gemini.generateJsonFresh(prompt, userText, schema, RANK_THINKING); // мимо кэша
         }
 
         // Берём гидов в порядке AI. remove() отбрасывает чужие id и повторы.

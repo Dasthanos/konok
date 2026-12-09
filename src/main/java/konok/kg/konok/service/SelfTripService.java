@@ -179,7 +179,15 @@ public class SelfTripService {
 
         List<Long> ids = places.stream().map(Place::getId).toList();
         String schema = ROUTE_SCHEMA_TEMPLATE.formatted(params.days(), ids);
-        JsonNode json = gemini.generateJson(ROUTE_PROMPT + "\n" + languageRule(text), toJson(input), schema, ROUTE_THINKING);
+        String prompt = ROUTE_PROMPT + "\n" + languageRule(text);
+        String userText = toJson(input);
+        JsonNode json = gemini.generateJson(prompt, userText, schema, ROUTE_THINKING);
+
+        // Модель иногда возвращает места, но с пустыми советами (note = ""). Переспрашиваем один раз, мимо кэша.
+        if (allNotesEmpty(json)) {
+            log.info("self-trip: AI вернул пустые советы, спрашиваем ещё раз");
+            json = gemini.generateJsonFresh(prompt, userText, schema, ROUTE_THINKING);
+        }
 
         // Проверяем ответ: только места из списка, без повторов, не больше days дней
         Map<Long, Place> byId = places.stream().collect(Collectors.toMap(Place::getId, Function.identity()));
@@ -212,6 +220,17 @@ public class SelfTripService {
             days.add(new TripDayDto(days.size() + 1, freeDayTitle(text), List.of()));
         }
         return days;
+    }
+
+    private static boolean allNotesEmpty(JsonNode json) {
+        for (JsonNode day : json.path("days")) {
+            for (JsonNode stop : day.path("places")) {
+                if (!stop.path("note").asText("").isBlank()) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static String languageRule(String text) {
