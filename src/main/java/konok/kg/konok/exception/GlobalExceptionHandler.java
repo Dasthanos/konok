@@ -1,5 +1,7 @@
 package konok.kg.konok.exception;
 
+import com.fasterxml.jackson.databind.JsonMappingException;
+import com.fasterxml.jackson.databind.exc.MismatchedInputException;
 import konok.kg.konok.dto.ErrorDto;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -12,6 +14,10 @@ import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+
+import java.time.LocalDate;
+import java.util.Arrays;
+import java.util.stream.Collectors;
 
 /**
  * Ловит все ошибки из контроллеров и отдаёт их в одном формате: {"error": "..."}.
@@ -37,9 +43,30 @@ public class GlobalExceptionHandler {
         return error(HttpStatus.BAD_REQUEST, message);
     }
 
-    /** Тело запроса не JSON или поле не того типа. */
+    /**
+     * Тело запроса не JSON или поле не того типа.
+     * Если Jackson знает, какое поле не подошло, называем его: «Неверное значение поля region. Допустимо: ...».
+     */
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ErrorDto> handleBadJson(HttpMessageNotReadableException ex) {
+        if (ex.getCause() instanceof MismatchedInputException mie && !mie.getPath().isEmpty()) {
+            StringBuilder field = new StringBuilder();
+            for (JsonMappingException.Reference ref : mie.getPath()) {
+                if (ref.getFieldName() != null) {
+                    field.append(field.isEmpty() ? "" : ".").append(ref.getFieldName());
+                } else {
+                    field.append('[').append(ref.getIndex()).append(']');
+                }
+            }
+            Class<?> type = mie.getTargetType();
+            String hint = "";
+            if (type != null && type.isEnum()) {
+                hint = ". Допустимо: " + Arrays.stream(type.getEnumConstants()).map(String::valueOf).collect(Collectors.joining(", "));
+            } else if (type == LocalDate.class) {
+                hint = ". Формат даты: ГГГГ-ММ-ДД, например 2026-12-20";
+            }
+            return error(HttpStatus.BAD_REQUEST, "Неверное значение поля " + field + hint);
+        }
         return error(HttpStatus.BAD_REQUEST, "Некорректный JSON в запросе");
     }
 
