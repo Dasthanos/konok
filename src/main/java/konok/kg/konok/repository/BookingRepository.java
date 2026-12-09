@@ -1,8 +1,12 @@
 package konok.kg.konok.repository;
 
 import konok.kg.konok.entity.Booking;
+import konok.kg.konok.entity.BookingStatus;
+import konok.kg.konok.entity.Region;
 import org.springframework.data.jpa.repository.EntityGraph;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
 import java.util.List;
 import java.util.Optional;
@@ -23,4 +27,30 @@ public interface BookingRepository extends JpaRepository<Booking, Long> {
     /** Одна бронь со всеми связями. */
     @EntityGraph(attributePaths = {"tourist", "guide", "guide.user"})
     Optional<Booking> findWithDetailsById(Long id);
+
+    /** Строка статистики: одна область. Spring сам заполнит её по псевдонимам из запроса (as region ...). */
+    interface RegionStatsRow {
+        Region getRegion();
+
+        long getBookings();
+
+        long getRevenue();
+
+        long getCommission();
+    }
+
+    /**
+     * Брони и деньги по областям одним SQL-запросом с GROUP BY.
+     * Область брони = область гида. Брони со статусом exclude (отменённые) не считаем: деньги вернулись туристу.
+     */
+    @Query("""
+            select b.guide.region as region,
+                   count(b) as bookings,
+                   coalesce(sum(b.totalPrice), 0) as revenue,
+                   coalesce(sum(b.commission), 0) as commission
+            from Booking b
+            where b.status <> :exclude
+            group by b.guide.region
+            """)
+    List<RegionStatsRow> statsByRegion(@Param("exclude") BookingStatus exclude);
 }
