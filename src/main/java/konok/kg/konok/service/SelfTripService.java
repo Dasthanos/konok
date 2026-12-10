@@ -16,6 +16,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -31,12 +32,15 @@ import java.util.stream.Collectors;
  * Маршрут «Самостоятельно» (POST /api/self-trip).
  *
  * 1. Текст -> параметры (тот же TripParamsParser, что и в подборе гида).
- * 2. Из базы берём места области (или все места, если область не названа).
+ * 2. Из базы берём места названных областей (или все места, если не названа ни одна).
  * 3. AI раскладывает ТОЛЬКО эти места по дням. Бэкенд проверяет каждый placeId
  *    и подставляет полные данные места из базы (координаты, promoted).
  *
  * Если AI недоступен: берём места области, которые лучше подходят под интересы,
  * выстраиваем цепочкой «к ближайшему» и делим поровну по дням.
+ *
+ * Если текст не о поездке по Кыргызстану («привет», «хочу в Париж»), маршрут не строим:
+ * days пустой, в message подсказка, как описать поездку.
  */
 @Slf4j
 @Service
@@ -130,14 +134,20 @@ public class SelfTripService {
         // Шаг 1. Текст -> параметры
         TripParamsParser.Result parsed = paramsParser.parse(text, DEFAULT_DAYS);
         TripParams params = parsed.params();
+        if (!parsed.isTrip()) {
+            log.info("self-trip: запрос не о поездке ({}), маршрут не строим ({} мс)", parsed.topic(),
+                    System.currentTimeMillis() - started);
+            return new SelfTripResponse(params, List.of(), TripMessages.offTopicRoute(parsed.topic(), text));
+        }
         if (params.days() > MAX_DAYS) {
             params = params.withDays(MAX_DAYS);
         }
 
-        // Шаг 2. Места из базы
-        List<Place> places = params.region() == null
+        // Шаг 2. Места из базы: из названных областей или, если не названо ни одной, все
+        List<Region> regions = parsed.regions();
+        List<Place> places = regions.isEmpty()
                 ? placeRepository.findAllByOrderByIdAsc()
-                : placeRepository.findByRegionOrderByIdAsc(params.region());
+                : placeRepository.findByRegionInOrderByIdAsc(regions);
 
         // Шаг 3. Маршрут
         List<TripDayDto> days = null;
@@ -151,13 +161,13 @@ public class SelfTripService {
         }
         if (days == null) {
             aiUsed = false;
-            days = routeWithoutAi(text, params, places);
+            days = routeWithoutAi(text, params, places, regions.isEmpty());
         }
 
         log.info("self-trip: {} -> {} дн., {} мест, режим {}, {} мс", params, days.size(),
                 days.stream().mapToInt(d -> d.places().size()).sum(), aiUsed ? "AI" : "без AI",
                 System.currentTimeMillis() - started);
-        return new SelfTripResponse(params, days);
+        return new SelfTripResponse(params, days, null);
     }
 
     // ---------- AI ----------
@@ -181,12 +191,14 @@ public class SelfTripService {
         String schema = ROUTE_SCHEMA_TEMPLATE.formatted(params.days(), ids);
         String prompt = ROUTE_PROMPT + "\n" + languageRule(text);
         String userText = toJson(input);
-        JsonNode json = gemini.generateJson(prompt, userText, schema, ROUTE_THINKING);
+        // Чем больше дней, тем длиннее ответ: 3 дня ~5 с, 14 дней дольше. Ждём 8 с + 1 с на день, но не больше 20 с.
+        Duration timeout = Duration.ofSeconds(Math.min(8 + params.days(), 20));
+        JsonNode json = gemini.generateJson(prompt, userText, schema, ROUTE_THINKING, timeout);
 
         // Модель иногда возвращает места, но с пустыми советами (note = ""). Переспрашиваем один раз, мимо кэша.
         if (allNotesEmpty(json)) {
             log.info("self-trip: AI вернул пустые советы, спрашиваем ещё раз");
-            json = gemini.generateJsonFresh(prompt, userText, schema, ROUTE_THINKING);
+            json = gemini.generateJsonFresh(prompt, userText, schema, ROUTE_THINKING, timeout);
         }
 
         // Проверяем ответ: только места из списка, без повторов, не больше days дней
@@ -243,11 +255,11 @@ public class SelfTripService {
     // ---------- Запасной режим ----------
 
     /**
-     * Без AI: выбираем область (если не названа — где больше всего мест под интересы),
+     * Без AI: места названных областей (если не названа ни одна — область, где больше всего мест под интересы),
      * берём до 3 мест на день, сначала подходящие под интересы, и выстраиваем их в цепочку по карте.
      */
-    private List<TripDayDto> routeWithoutAi(String text, TripParams params, List<Place> places) {
-        List<Place> pool = params.region() == null ? bestRegionPlaces(places, params.interests()) : places;
+    private List<TripDayDto> routeWithoutAi(String text, TripParams params, List<Place> places, boolean anyRegion) {
+        List<Place> pool = anyRegion ? bestRegionPlaces(places, params.interests()) : places;
 
         int limit = Math.min(pool.size(), params.days() * FALLBACK_PLACES_PER_DAY);
         List<Place> chosen = inTravelOrder(pool.stream()

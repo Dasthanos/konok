@@ -4,12 +4,12 @@ import konok.kg.konok.dto.CreateReviewRequest;
 import konok.kg.konok.dto.ReviewDto;
 import konok.kg.konok.entity.Booking;
 import konok.kg.konok.entity.BookingStatus;
-import konok.kg.konok.entity.GuideProfile;
 import konok.kg.konok.entity.Review;
 import konok.kg.konok.entity.Role;
 import konok.kg.konok.entity.User;
 import konok.kg.konok.exception.ApiException;
 import konok.kg.konok.repository.BookingRepository;
+import konok.kg.konok.repository.GuideProfileRepository;
 import konok.kg.konok.repository.ReviewRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -29,6 +29,7 @@ public class ReviewService {
     private final CurrentUserService currentUser;
     private final BookingRepository bookingRepository;
     private final ReviewRepository reviewRepository;
+    private final GuideProfileRepository guideRepository;
 
     @Transactional
     public ReviewDto create(Long userId, CreateReviewRequest request) {
@@ -59,18 +60,10 @@ public class ReviewService {
             throw ApiException.conflict(ALREADY_REVIEWED);
         }
 
-        addToRating(booking.getGuide(), request.rating());
-        // save() для гида не нужен: изменения сохранятся сами в конце транзакции
-        return ReviewDto.from(review);
-    }
-
-    /**
-     * Новое среднее без пересчёта всех отзывов: (рейтинг × число отзывов + новая оценка) / (число + 1).
-     * Храним точное значение, округляем до десятых только в ответе API (GuideDto).
-     */
-    private static void addToRating(GuideProfile guide, int rating) {
-        int count = guide.getReviewsCount();
-        guide.setRating((guide.getRating() * count + rating) / (count + 1));
-        guide.setReviewsCount(count + 1);
+        ReviewDto result = ReviewDto.from(review);
+        // Новое среднее без пересчёта всех отзывов, одним атомарным UPDATE (см. GuideProfileRepository.addRating).
+        // Храним точное значение, округляем до десятых только в ответе API (GuideDto).
+        guideRepository.addRating(booking.getGuide().getId(), request.rating());
+        return result;
     }
 }

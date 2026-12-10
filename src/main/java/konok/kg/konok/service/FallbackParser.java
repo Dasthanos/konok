@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -22,8 +23,8 @@ public class FallbackParser {
     // UNICODE_CHARACTER_CLASS нужен, чтобы \b и \w работали с кириллицей
     private static final int FLAGS = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS;
 
-    /** «5 дней», «3 дня», «7-дневный», «4 days» */
-    private static final Pattern DAYS = Pattern.compile("(\\d{1,2})\\s*-?\\s*(?:дн|день|сут|day)", FLAGS);
+    /** «5 дней», «3 дня», «7-дневный», «4 days». (?<!\\d): из «100 дней» не вырезать «00 дней». */
+    private static final Pattern DAYS = Pattern.compile("(?<!\\d)(\\d{1,3})\\s*-?\\s*(?:дн|день|сут|day)", FLAGS);
     /** «выходные», «на выходных», «weekend» = 2 дня */
     private static final Pattern WEEKEND = Pattern.compile("выходн|weekend", FLAGS);
     /** «неделя», «2 недели», «a week», но не «weekend» */
@@ -32,6 +33,14 @@ public class FallbackParser {
     private static final Pattern BUDGET_DOLLAR_FIRST = Pattern.compile("\\$\\s*(\\d+(?:[ ,]\\d{3})*)", FLAGS);
     /** «600$», «600 долларов», «600 usd», «600 dollars», «600 баксов» */
     private static final Pattern BUDGET_DOLLAR_AFTER = Pattern.compile("(\\d+(?:[ ,]\\d{3})*)\\s*(?:\\$|usd|долл|dollar|бакс)", FLAGS);
+    /** Что идёт сразу после суммы, если она за день: «$80 в день», «80$/сутки», «50 долларов за день», «$60 a day». */
+    private static final Pattern PER_DAY_AFTER = Pattern.compile("^\\w*\\s*(?:/|в|за|per|a|each)?\\s*(?:день|дня|сутк|сут|day|daily|night|ноч)", FLAGS);
+    /** Больше такой суммы бюджет не считаем (как и в разборе через AI). */
+    private static final int MAX_BUDGET = 1_000_000;
+    private static final int MAX_DAYS = 30;
+    /** Слова, по которым понятно, что текст о поездке, даже если в нём нет ни сроков, ни мест. */
+    private static final Pattern TRIP_WORDS = words("тур|поезд|путеше|отдох|отдых|гид|маршрут|экскурс|съезд|поехат|едем|"
+            + "каникул|отпуск|кыргыз|киргиз|trip|tour|travel|guide|vacation|holiday|visit|route|kyrgyz");
 
     /** Области и города/места в них. \b — начало слова, чтобы «ош» не находилось внутри «хорошо». */
     private static final Map<Region, Pattern> REGIONS = new LinkedHashMap<>();
@@ -61,10 +70,29 @@ public class FallbackParser {
         INTERESTS.put("ski", words("лыж|сноуборд|ski|snowboard"));
     }
 
+    /**
+     * Полный результат разбора.
+     * params.budget — бюджет на всю поездку, budgetPerDay — если сумма указана за день («$80 в день»).
+     * regions — все названные области в порядке упоминания («Иссык-Куль и Нарын» -> [ISSYK_KUL, NARYN]).
+     * looksLikeTrip = false: в тексте нет ничего о поездке («привет», «напиши стих»).
+     */
+    public record Details(TripParams params, Integer budgetPerDay, List<Region> regions, boolean looksLikeTrip) {
+    }
+
     /** Разбирает текст. Не найденное остаётся null (interests — пустой список). */
     public TripParams parse(String text) {
+        return parseDetailed(text).params();
+    }
+
+    public Details parseDetailed(String text) {
         String t = text == null ? "" : text;
-        return new TripParams(parseDays(t), parseBudget(t), parseRegion(t), parseInterests(t));
+        Integer[] budgets = parseBudgets(t);
+        List<Region> regions = parseRegions(t);
+        TripParams params = new TripParams(parseDays(t), budgets[0], regions.isEmpty() ? null : regions.get(0),
+                parseInterests(t));
+        boolean looksLikeTrip = params.days() != null || params.budget() != null || budgets[1] != null
+                || params.region() != null || !params.interests().isEmpty() || TRIP_WORDS.matcher(t).find();
+        return new Details(params, budgets[1], regions, looksLikeTrip);
     }
 
     private Integer parseDays(String t) {
@@ -83,29 +111,52 @@ public class FallbackParser {
         return null;
     }
 
-    private Integer parseBudget(String t) {
+    /**
+     * Суммы в долларах: [0] — на всю поездку, [1] — за день. Берём первую сумму каждого вида.
+     * «$600» — на всю поездку, «$80 в день» — за день.
+     */
+    private Integer[] parseBudgets(String t) {
+        Integer total = null;
+        Integer perDay = null;
         for (Pattern p : List.of(BUDGET_DOLLAR_FIRST, BUDGET_DOLLAR_AFTER)) {
             Matcher m = p.matcher(t);
-            if (m.find()) {
-                int amount = Integer.parseInt(m.group(1).replaceAll("\\D", ""));
-                return amount > 0 ? amount : null;
+            while (m.find()) {
+                Integer amount = toAmount(m.group(1));
+                if (amount == null) {
+                    continue;
+                }
+                boolean daily = PER_DAY_AFTER.matcher(t.substring(m.end())).find();
+                if (daily && perDay == null) {
+                    perDay = amount;
+                } else if (!daily && total == null) {
+                    total = amount;
+                }
             }
         }
-        return null;
+        return new Integer[]{total, perDay};
+    }
+
+    /** «1 200» -> 1200. Слишком большие числа (их не уместить в int) и ноль — не бюджет. */
+    private static Integer toAmount(String raw) {
+        String digits = raw.replaceAll("\\D", "");
+        if (digits.isEmpty() || digits.length() > 9) {
+            return null;
+        }
+        int amount = Integer.parseInt(digits);
+        return amount > 0 && amount <= MAX_BUDGET ? amount : null;
     }
 
     /** Если упомянуто несколько областей, берём ту, что раньше в тексте. */
-    private Region parseRegion(String t) {
-        Region best = null;
-        int bestPos = Integer.MAX_VALUE;
+    /** Все названные области, в том порядке, в каком они встречаются в тексте. */
+    private List<Region> parseRegions(String t) {
+        Map<Integer, Region> byPosition = new TreeMap<>();
         for (Map.Entry<Region, Pattern> e : REGIONS.entrySet()) {
             Matcher m = e.getValue().matcher(t);
-            if (m.find() && m.start() < bestPos) {
-                best = e.getKey();
-                bestPos = m.start();
+            if (m.find()) {
+                byPosition.put(m.start(), e.getKey());
             }
         }
-        return best;
+        return List.copyOf(byPosition.values());
     }
 
     private List<String> parseInterests(String t) {
@@ -118,8 +169,9 @@ public class FallbackParser {
         return result;
     }
 
+    /** Больше 30 дней не бронируем: «45 дней» понимаем как 30. */
     private static Integer validDays(int days) {
-        return days >= 1 && days <= 30 ? days : null;
+        return days >= 1 ? Math.min(days, MAX_DAYS) : null;
     }
 
     /** Список начал слов через | -> шаблон «слово начинается с одного из них». */

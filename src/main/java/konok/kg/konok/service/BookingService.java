@@ -100,8 +100,7 @@ public class BookingService {
         if (!booking.getGuide().getId().equals(profile.getId())) {
             throw ApiException.forbidden("Это бронь другого гида");
         }
-        changeStatus(booking, BookingStatus.COMPLETED, "Завершить");
-        return toDto(booking);
+        return changeStatus(bookingId, BookingStatus.COMPLETED, "Завершить");
     }
 
     /** Турист или гид этой брони отменяет её: PAID_HELD → CANCELLED, деньги возвращаются туристу. */
@@ -115,8 +114,7 @@ public class BookingService {
         if (!isTourist && !isGuide) {
             throw ApiException.forbidden("Это чужая бронь");
         }
-        changeStatus(booking, BookingStatus.CANCELLED, "Отменить");
-        return toDto(booking);
+        return changeStatus(bookingId, BookingStatus.CANCELLED, "Отменить");
     }
 
     // ---------- помощники ----------
@@ -132,13 +130,18 @@ public class BookingService {
                 .orElseThrow(() -> ApiException.notFound("Бронь не найдена"));
     }
 
-    /** Статус меняется только из PAID_HELD. Повторное завершение или отмена — 409. */
-    private void changeStatus(Booking booking, BookingStatus newStatus, String action) {
-        if (booking.getStatus() != BookingStatus.PAID_HELD) {
-            throw ApiException.conflict(action + " можно только оплаченную бронь (сейчас статус " + booking.getStatus() + ")");
+    /**
+     * Статус меняется только из PAID_HELD. Повторное завершение или отмена — 409.
+     * Проверку и запись делает один UPDATE в базе, поэтому из двух одновременных запросов
+     * («Завершить» от гида и «Отменить» от туриста) пройдёт только один.
+     */
+    private BookingDto changeStatus(Long bookingId, BookingStatus newStatus, String action) {
+        if (bookingRepository.changeStatus(bookingId, BookingStatus.PAID_HELD, newStatus) == 0) {
+            BookingStatus current = findBooking(bookingId).getStatus();
+            throw ApiException.conflict(action + " можно только оплаченную бронь (сейчас статус " + current + ")");
         }
-        booking.setStatus(newStatus); // сохранится само в конце транзакции
-        log.info("Бронь {}: PAID_HELD → {}", booking.getId(), newStatus);
+        log.info("Бронь {}: PAID_HELD → {}", bookingId, newStatus);
+        return toDto(findBooking(bookingId)); // перечитываем из базы: UPDATE прошёл мимо объекта в памяти
     }
 
     private BookingDto toDto(Booking booking) {

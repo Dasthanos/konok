@@ -15,6 +15,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -25,10 +26,11 @@ import java.util.Map;
  * Подбор гида по тексту туриста (POST /api/match).
  *
  * 1. AI разбирает текст в параметры: дни, бюджет, область, интересы.
- * 2. SQL отбирает гидов: pricePerDay * days <= budget и нужная область (до 10, по рейтингу).
+ * 2. SQL отбирает гидов: pricePerDay * days <= budget и названные области (до 10, по рейтингу).
  * 3. AI ранжирует ТОЛЬКО этих гидов и пишет, почему каждый подходит.
  *
- * Шаг 1 делает TripParamsParser (общий с маршрутом /api/self-trip).
+ * Шаг 1 делает TripParamsParser (общий с маршрутом /api/self-trip). Если текст не о поездке
+ * по Кыргызстану («привет», «хочу в Париж»), гидов не ищем и отвечаем подсказкой в message.
  * Если AI недоступен, работает запасной режим: разбор регулярками и сортировка по интересам и рейтингу.
  * Транзакцию не держим: гиды грузятся одним запросом, а AI отвечает секунды.
  */
@@ -41,7 +43,8 @@ public class MatchService {
     private static final int MAX_REASON_LENGTH = 500;
     /** Для ранжирования даём модели немного подумать: с MINIMAL она иногда возвращает пустые reason. */
     private static final String RANK_THINKING = "LOW";
-    static final String NO_GUIDES_MESSAGE = "Нет гидов в бюджете. Попробуйте увеличить бюджет или убрать регион.";
+    /** Обычно ранжирование занимает 1,5–4 с. Дольше 9 с — модель «зависла», спрашиваем другую. */
+    private static final Duration RANK_TIMEOUT = Duration.ofSeconds(9);
 
     private static final String RANK_PROMPT = """
             Ты помогаешь туристу выбрать местного гида в Кыргызстане.
@@ -53,6 +56,9 @@ public class MatchService {
             Для каждого гида напиши reason: 1–2 коротких предложения, почему он подходит именно под этот запрос.
             Опирайся только на данные гида из списка (description, specialties, languages, rating, totalPrice).
             Ничего не придумывай: ни опыт, ни маршруты, ни цены, которых нет в данных.
+            Будь честным. Если турист просит то, чего нет у гида (например, дайвинг, сёрфинг или нужный язык),
+            не делай вид, что гид это предлагает: коротко скажи, что этого нет, и чем гид может быть полезен вместо этого.
+            Если в запросе нет интересов, объясни выбор тем, что есть: рейтинг, языки, цена, чем гид занимается.
             Не пиши коды вроде trekking или eagle_hunting: называй интересы обычными словами.
             guideId бери только из списка.
             """;
@@ -91,12 +97,17 @@ public class MatchService {
         TripParamsParser.Result parsed = paramsParser.parse(text, DEFAULT_DAYS);
         TripParams params = parsed.params();
         boolean aiAvailable = parsed.aiWorked(); // если AI упал на разборе, второй вызов не делаем
+        if (!parsed.isTrip()) {
+            log.info("match: запрос не о поездке ({}), гидов не ищем ({} мс)", parsed.topic(),
+                    System.currentTimeMillis() - started);
+            return new MatchResponse(params, List.of(), TripMessages.offTopicMatch(parsed.topic(), text));
+        }
 
         // Шаг 2. SQL-фильтр по бюджету и области
-        List<GuideDto> candidates = findCandidates(params);
+        List<GuideDto> candidates = findCandidates(params, parsed.regions());
         if (candidates.isEmpty()) {
             log.info("match: {} -> гидов нет ({} мс)", params, System.currentTimeMillis() - started);
-            return new MatchResponse(params, List.of(), NO_GUIDES_MESSAGE);
+            return new MatchResponse(params, List.of(), TripMessages.noGuides(text));
         }
 
         // Шаг 3. Ранжирование и объяснения
@@ -120,13 +131,14 @@ public class MatchService {
 
     // ---------- Шаг 2: SQL ----------
 
-    private List<GuideDto> findCandidates(TripParams params) {
+    /** @param regions названные туристом области; пусто — ищем по всей стране */
+    private List<GuideDto> findCandidates(TripParams params, List<Region> regions) {
         // pricePerDay * days <= budget  <=>  pricePerDay <= budget / days (целые доллары)
         int maxPricePerDay = params.budget() == null ? Integer.MAX_VALUE : params.budget() / params.days();
 
-        List<GuideProfile> guides = params.region() == null
-                ? guideRepository.findTop10ByPricePerDayLessThanEqualOrderByRatingDesc(maxPricePerDay)
-                : guideRepository.findTop10ByRegionAndPricePerDayLessThanEqualOrderByRatingDesc(params.region(), maxPricePerDay);
+        List<GuideProfile> guides = regions.isEmpty()
+                ? guideRepository.findTop10ByPricePerDayLessThanEqualOrderByRatingDescIdAsc(maxPricePerDay)
+                : guideRepository.findTop10ByRegionInAndPricePerDayLessThanEqualOrderByRatingDescIdAsc(regions, maxPricePerDay);
 
         return guides.stream().map(GuideDto::from).toList();
     }
@@ -151,12 +163,12 @@ public class MatchService {
         String prompt = RANK_PROMPT + "\n" + languageRule(text);
         String userText = toJson(input);
         String schema = RANK_SCHEMA_TEMPLATE.formatted(ids);
-        JsonNode json = gemini.generateJson(prompt, userText, schema, RANK_THINKING);
+        JsonNode json = gemini.generateJson(prompt, userText, schema, RANK_THINKING, RANK_TIMEOUT);
 
         // Иногда (~1 раз из 6) модель возвращает правильные id, но reason = "" у всех. Переспрашиваем один раз.
         if (allReasonsEmpty(json)) {
             log.info("match: AI вернул пустые объяснения, спрашиваем ещё раз");
-            json = gemini.generateJsonFresh(prompt, userText, schema, RANK_THINKING); // мимо кэша
+            json = gemini.generateJsonFresh(prompt, userText, schema, RANK_THINKING, RANK_TIMEOUT); // мимо кэша
         }
 
         // Берём гидов в порядке AI. remove() отбрасывает чужие id и повторы.

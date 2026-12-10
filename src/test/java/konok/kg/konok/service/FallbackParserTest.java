@@ -61,4 +61,50 @@ class FallbackParserTest {
     void oshAsAWord() {
         assertThat(parser.parse("2 дня в Оше").region()).isEqualTo(Region.OSH);
     }
+
+    @Test
+    void budgetPerDayIsSeparatedFromTotal() {
+        FallbackParser.Details perDay = parser.parseDetailed("5 дней в Нарыне, до $80 в день");
+        assertThat(perDay.params().budget()).isNull();
+        assertThat(perDay.budgetPerDay()).isEqualTo(80);
+
+        assertThat(parser.parseDetailed("50 долларов за день").budgetPerDay()).isEqualTo(50);
+        assertThat(parser.parseDetailed("$60 a day, Karakol").budgetPerDay()).isEqualTo(60);
+        assertThat(parser.parseDetailed("80$/сутки").budgetPerDay()).isEqualTo(80);
+
+        FallbackParser.Details total = parser.parseDetailed("$600 на 5 дней");
+        assertThat(total.params().budget()).isEqualTo(600);
+        assertThat(total.budgetPerDay()).isNull();
+        assertThat(parser.parseDetailed("$300 за 3 дня").params().budget()).isEqualTo(300);
+    }
+
+    @Test
+    void longTripsAreCappedAt30Days() {
+        assertThat(parser.parse("40 дней в Караколе").days()).isEqualTo(30);
+        assertThat(parser.parse("100 дней в горах").days()).isEqualTo(30);
+    }
+
+    @Test
+    void hugeAmountIsNotABudgetAndDoesNotCrash() {
+        assertThat(parser.parse("3 дня, бюджет $99999999999").budget()).isNull();
+    }
+
+    @Test
+    void findsAllNamedRegionsInOrder() {
+        FallbackParser.Details d = parser.parseDetailed("Неделя: Каракол, потом Сон-Куль");
+
+        assertThat(d.regions()).containsExactly(Region.ISSYK_KUL, Region.NARYN);
+        assertThat(d.params().region()).isEqualTo(Region.ISSYK_KUL);
+    }
+
+    @Test
+    void recognizesTextsThatAreNotAboutTrips() {
+        assertThat(parser.parseDetailed("привет").looksLikeTrip()).isFalse();
+        assertThat(parser.parseDetailed("напиши стих про кота").looksLikeTrip()).isFalse();
+        assertThat(parser.parseDetailed("как дела?").looksLikeTrip()).isFalse();
+
+        assertThat(parser.parseDetailed("хочу отдохнуть").looksLikeTrip()).isTrue();
+        assertThat(parser.parseDetailed("Hello! I want to visit Kyrgyzstan").looksLikeTrip()).isTrue();
+        assertThat(parser.parseDetailed("Нарын").looksLikeTrip()).isTrue();
+    }
 }

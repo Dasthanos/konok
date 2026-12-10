@@ -33,8 +33,8 @@ public class GuideService {
     /** region == null: все гиды. Сортировка по рейтингу, лучшие сверху. */
     public List<GuideDto> list(Region region) {
         var guides = (region == null)
-                ? guideRepository.findAllByOrderByRatingDesc()
-                : guideRepository.findByRegionOrderByRatingDesc(region);
+                ? guideRepository.findAllByOrderByRatingDescIdAsc()
+                : guideRepository.findByRegionOrderByRatingDescIdAsc(region);
         return guides.stream().map(GuideDto::from).toList();
     }
 

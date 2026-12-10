@@ -5,15 +5,17 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import konok.kg.konok.exception.AiException;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.net.SocketTimeoutException;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -31,21 +33,34 @@ import java.util.concurrent.ConcurrentHashMap;
  * Схему ответа (JSON Schema) передаём в generationConfig.responseJsonSchema,
  * поэтому модель не может вернуть поля, которых мы не ждём.
  *
- * Любая проблема (нет ключа, 429, таймаут, кривой JSON) превращается в AiException:
- * вызывающий сервис ловит её и переходит в запасной режим.
+ * Надёжность (бесплатный тариф часто перегружен):
+ * - две модели: основная (AI_MODEL) и запасная (AI_FALLBACK_MODEL). У каждой свой лимит запросов
+ *   в минуту и своя очередь у Google. Если модель ответила 429/503, не ответила вовремя
+ *   или вернула мусор, сразу спрашиваем другую;
+ * - модель, которая только что сбоила, минуту «отдыхает»: её спрашивают второй, а не первой,
+ *   чтобы каждый запрос не ждал заведомый отказ. Если у модели кончился суточный лимит
+ *   (у gemini-3.5-flash на бесплатном тарифе всего 20 запросов в день), она отдыхает час;
+ * - до трёх попыток: основная → запасная → основная. Третья — только если первые две отказали быстро
+ *   (503 «перегружен» обычно проходит через секунду); если уже ждали полный таймаут, больше не пробуем;
+ * - таймауты короткие: на демо лучше быстро спросить другую модель, чем висеть полминуты.
  *
- * Кэш: удачные ответы храним в памяти. Бесплатный тариф даёт всего 15 запросов в минуту,
- * а на демо одни и те же кнопки-примеры жмут много раз. Ключ кэша — весь запрос целиком
+ * Кэш: удачные ответы храним в памяти 6 часов. Ключ — весь запрос целиком
  * (промпт, текст, данные из базы, схема), поэтому устаревший ответ не вернётся:
  * поменялась цена или рейтинг гида — поменялся и ключ.
+ *
+ * Если не помогла ни одна модель — AiException: вызывающий сервис ловит её и работает без AI.
  */
 @Slf4j
 @Component
 public class GeminiClient {
 
     private static final String BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
-    private static final int MAX_ATTEMPTS = 2;
-    private static final long RETRY_DELAY_MS = 500;
+    /** Быстрый разбор текста (MINIMAL) обычно занимает ~1 с. */
+    static final Duration FAST_TIMEOUT = Duration.ofSeconds(5);
+    /** Сколько модель после сбоя спрашивается второй, а не первой. */
+    private static final Duration COOLDOWN = Duration.ofSeconds(60);
+    /** Кончился суточный лимит: раньше чем через час пробовать нет смысла. */
+    private static final Duration DAILY_LIMIT_COOLDOWN = Duration.ofHours(1);
     private static final Duration CACHE_TTL = Duration.ofHours(6);
     private static final int CACHE_MAX_ENTRIES = 500;
 
@@ -53,28 +68,45 @@ public class GeminiClient {
     }
 
     private final Map<String, CachedAnswer> cache = new ConcurrentHashMap<>();
-
-    private final RestClient restClient;
+    /** Свой клиент на каждый таймаут: в SimpleClientHttpRequestFactory таймаут задаётся при создании. */
+    private final Map<Duration, RestClient> clients = new ConcurrentHashMap<>();
+    /** Модель → до какого момента она «отдыхает» после сбоя. */
+    private final Map<String, Instant> restingUntil = new ConcurrentHashMap<>();
+    private final RestClient.Builder restClientBuilder;
     private final ObjectMapper objectMapper;
     private final String apiKey;
     private final String model;
+    private final String fallbackModel;
 
+    @Autowired
     public GeminiClient(RestClient.Builder restClientBuilder,
                         ObjectMapper objectMapper,
                         @Value("${ai.api-key:}") String apiKey,
-                        @Value("${ai.model}") String model) {
-        // Таймауты: на демо лучше быстро уйти в запасной режим, чем висеть минуту
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(Duration.ofSeconds(5));
-        requestFactory.setReadTimeout(Duration.ofSeconds(20));
-
-        this.restClient = restClientBuilder
-                .baseUrl(BASE_URL)
-                .requestFactory(requestFactory)
-                .build();
+                        @Value("${ai.model}") String model,
+                        @Value("${ai.fallback-model:}") String fallbackModel) {
+        this.restClientBuilder = restClientBuilder;
         this.objectMapper = objectMapper;
         this.apiKey = apiKey == null ? "" : apiKey.trim();
         this.model = model;
+        this.fallbackModel = fallbackModel == null ? "" : fallbackModel.trim();
+    }
+
+    /** Без запасной модели (для тестов). */
+    public GeminiClient(RestClient.Builder restClientBuilder, ObjectMapper objectMapper, String apiKey, String model) {
+        this(restClientBuilder, objectMapper, apiKey, model, "");
+    }
+
+    private RestClient client(Duration readTimeout) {
+        return clients.computeIfAbsent(readTimeout, timeout -> {
+            SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+            requestFactory.setConnectTimeout(Duration.ofSeconds(5));
+            requestFactory.setReadTimeout(timeout);
+            // clone(): из одного builder собираем клиенты с разными таймаутами
+            return restClientBuilder.clone()
+                    .baseUrl(BASE_URL)
+                    .requestFactory(requestFactory)
+                    .build();
+        });
     }
 
     /** true, если ключ задан и AI можно вызывать. */
@@ -92,27 +124,31 @@ public class GeminiClient {
      */
     public JsonNode generateJson(String systemPrompt, String userText, String jsonSchema) {
         // MINIMAL: модель почти не «размышляет», отвечает быстрее (~0,7 с вместо ~1,1 с)
-        return generateJson(systemPrompt, userText, jsonSchema, "MINIMAL");
+        return generateJson(systemPrompt, userText, jsonSchema, "MINIMAL", FAST_TIMEOUT);
     }
 
     /**
      * То же, но с выбором, сколько модели «размышлять» перед ответом:
      * MINIMAL (быстрее всего), LOW, MEDIUM, HIGH. Больше размышлений — точнее, но дольше.
+     *
+     * @param timeout сколько ждать ответа одной модели. Не дождались — спрашиваем другую.
      */
-    public JsonNode generateJson(String systemPrompt, String userText, String jsonSchema, String thinkingLevel) {
-        return generate(systemPrompt, userText, jsonSchema, thinkingLevel, true);
+    public JsonNode generateJson(String systemPrompt, String userText, String jsonSchema, String thinkingLevel,
+                                 Duration timeout) {
+        return generate(systemPrompt, userText, jsonSchema, thinkingLevel, timeout, true);
     }
 
     /**
      * Как generateJson, но мимо кэша. Нужен для повтора, когда прошлый ответ не подошёл
      * (например, модель вернула пустые объяснения). Новый ответ заменит старый в кэше.
      */
-    public JsonNode generateJsonFresh(String systemPrompt, String userText, String jsonSchema, String thinkingLevel) {
-        return generate(systemPrompt, userText, jsonSchema, thinkingLevel, false);
+    public JsonNode generateJsonFresh(String systemPrompt, String userText, String jsonSchema, String thinkingLevel,
+                                      Duration timeout) {
+        return generate(systemPrompt, userText, jsonSchema, thinkingLevel, timeout, false);
     }
 
     private JsonNode generate(String systemPrompt, String userText, String jsonSchema, String thinkingLevel,
-                              boolean useCache) {
+                              Duration timeout, boolean useCache) {
         if (!isEnabled()) {
             throw new AiException("AI выключен: не задан AI_API_KEY");
         }
@@ -135,36 +171,121 @@ public class GeminiClient {
                         "responseMimeType", "application/json",
                         "responseJsonSchema", parseJson(jsonSchema, "схема ответа"),
                         "thinkingConfig", Map.of("thinkingLevel", thinkingLevel)));
+        RestClient client = client(timeout);
 
-        long started = System.currentTimeMillis();
-        JsonNode response;
-        try {
-            response = postWithRetry(body);
-        } catch (RestClientResponseException e) {
-            // 400 — ошибка в запросе, 429 — лимит бесплатного тарифа, 5xx — проблемы у Google
-            String errorBody = e.getResponseBodyAsString();
-            if (e.getStatusCode().value() == 429) {
-                // Google пишет, какой лимит кончился: «... limit: 15, model: ..., description: ... per minute ...»
-                int at = errorBody.indexOf("Quota exceeded");
-                log.warn("Gemini HTTP 429: кончился лимит бесплатного тарифа, работаем без AI. {}",
-                        shorten(at >= 0 ? errorBody.substring(at) : errorBody));
-            } else {
-                log.warn("Gemini ответил HTTP {}: {}", e.getStatusCode().value(), shorten(errorBody));
+        List<String> models = modelsInOrder();
+        AiException lastError = null;
+        long startedAll = System.currentTimeMillis();
+        for (int i = 0; i < models.size(); i++) {
+            if (i == 2 && System.currentTimeMillis() - startedAll >= timeout.toMillis()) {
+                break; // две попытки уже заняли целый таймаут: третья сделала бы ответ слишком долгим
             }
-            throw new AiException("AI недоступен (HTTP " + e.getStatusCode().value() + ")", e);
-        } catch (ResourceAccessException e) {
-            log.warn("Gemini не ответил вовремя или нет сети: {}", e.getMessage());
-            throw new AiException("AI не ответил вовремя", e);
-        } catch (RestClientException e) {
-            log.warn("Ошибка запроса к Gemini: {}", e.getMessage());
-            throw new AiException("Ошибка запроса к AI", e);
+            String m = models.get(i);
+            if (i > 0 && (i == 2 || m.equals(models.get(i - 1)))) {
+                pause(500L * i); // перед повтором даём Google передохнуть: 0,5 с, потом 1 с
+            }
+            long started = System.currentTimeMillis();
+            Duration rest = COOLDOWN;
+            try {
+                // Тело читаем строкой и разбираем сами: так не зависим от Content-Type в ответе
+                String raw = client.post()
+                        .uri("/models/{model}:generateContent", m)
+                        .header("x-goog-api-key", apiKey)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(body)
+                        .retrieve()
+                        .body(String.class);
+                if (raw == null || raw.isBlank()) {
+                    throw new AiException("AI вернул пустое тело ответа");
+                }
+                JsonNode result = parseJson(stripCodeFence(extractText(parseJson(raw, "ответ Gemini"))), "ответ AI");
+                log.info("Gemini {} ответил за {} мс", m, System.currentTimeMillis() - started);
+                restingUntil.remove(m);
+                remember(key, result);
+                return result.deepCopy();
+            } catch (RestClientResponseException e) {
+                // 400 — ошибка в запросе, 429 — лимит бесплатного тарифа, 5xx — перегрузка у Google
+                lastError = new AiException("AI недоступен (HTTP " + e.getStatusCode().value() + ")", e);
+                logFailure(m, describe(e));
+                if (isDailyLimit(e)) {
+                    rest = DAILY_LIMIT_COOLDOWN;
+                }
+            } catch (RestClientException e) {
+                // сюда же попадает таймаут: и до ответа, и посреди чтения тела
+                long ms = System.currentTimeMillis() - started;
+                if (isTimeout(e)) {
+                    lastError = new AiException("AI не ответил вовремя", e);
+                    logFailure(m, "не ответил за " + ms + " мс");
+                } else {
+                    lastError = new AiException("Ошибка запроса к AI", e);
+                    logFailure(m, "ошибка через " + ms + " мс: " + e.getMessage());
+                }
+            } catch (AiException e) {
+                // пустой ответ или кривой JSON от этой модели: другая может справиться
+                lastError = e;
+                logFailure(m, e.getMessage());
+            }
+            restingUntil.put(m, Instant.now().plus(rest));
         }
+        throw lastError;
+    }
 
-        String text = extractText(response);
-        JsonNode result = parseJson(stripCodeFence(text), "ответ AI");
-        log.info("Gemini {} ответил за {} мс", model, System.currentTimeMillis() - started);
-        remember(key, result);
-        return result.deepCopy();
+    /**
+     * Порядок попыток. Обычно: основная → запасная → основная.
+     * Основная недавно сбоила: запасная → основная → основная.
+     * Запасной нет или она сама отдыхает: основная трижды.
+     */
+    private List<String> modelsInOrder() {
+        Instant now = Instant.now();
+        if (fallbackModel.isEmpty() || fallbackModel.equals(model) || isResting(fallbackModel, now)) {
+            return List.of(model, model, model);
+        }
+        return isResting(model, now)
+                ? List.of(fallbackModel, model, model)
+                : List.of(model, fallbackModel, model);
+    }
+
+    /** 429 бывает за минутный лимит и за суточный. Суточный Google называет «per day». */
+    private static boolean isDailyLimit(RestClientResponseException e) {
+        String body = e.getResponseBodyAsString();
+        return e.getStatusCode().value() == 429 && (body.contains("per day") || body.contains("PerDay"));
+    }
+
+    private boolean isResting(String m, Instant now) {
+        Instant until = restingUntil.get(m);
+        return until != null && now.isBefore(until);
+    }
+
+    /** Таймаут может прийти обёрнутым в несколько исключений: ищем его по всей цепочке причин. */
+    private static boolean isTimeout(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof SocketTimeoutException || t instanceof HttpTimeoutException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void logFailure(String model, String what) {
+        log.warn("Gemini {}: {}", model, what);
+    }
+
+    /** Короткое описание ошибки для лога. Для 429 Google пишет, какой лимит кончился. */
+    private static String describe(RestClientResponseException e) {
+        String body = e.getResponseBodyAsString();
+        if (e.getStatusCode().value() == 429) {
+            int at = body.indexOf("Quota exceeded");
+            return "HTTP 429, кончился лимит бесплатного тарифа. " + shorten(at >= 0 ? body.substring(at) : body);
+        }
+        return "HTTP " + e.getStatusCode().value() + ": " + shorten(body);
+    }
+
+    private static void pause(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     private void remember(String key, JsonNode json) {
@@ -189,36 +310,6 @@ public class GeminiClient {
             return HexFormat.of().formatHex(sha.digest());
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 недоступен", e);
-        }
-    }
-
-    /**
-     * Отправляет запрос. Если Google ответил 5xx (например, 503 «model is experiencing high demand»),
-     * один раз повторяет через полсекунды: такие сбои обычно мгновенные.
-     * 4xx (неверный ключ, лимит 429) не повторяем — повтор не поможет.
-     */
-    private JsonNode postWithRetry(Map<String, Object> body) {
-        for (int attempt = 1; ; attempt++) {
-            try {
-                return restClient.post()
-                        .uri("/models/{model}:generateContent", model)
-                        .header("x-goog-api-key", apiKey)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(body)
-                        .retrieve()
-                        .body(JsonNode.class);
-            } catch (RestClientResponseException e) {
-                if (!e.getStatusCode().is5xxServerError() || attempt >= MAX_ATTEMPTS) {
-                    throw e;
-                }
-                log.info("Gemini ответил HTTP {}, повторяю через {} мс", e.getStatusCode().value(), RETRY_DELAY_MS);
-                try {
-                    Thread.sleep(RETRY_DELAY_MS);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw e;
-                }
-            }
         }
     }
 

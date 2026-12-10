@@ -28,3 +28,6 @@ springdoc:
 ai:
   api-key: ${AI_API_KEY:}
   model: ${AI_MODEL:gemini-3.5-flash-lite}
+  # Запасная модель: если основная перегружена (503), упёрлась в лимит (429) или молчит,
+  # GeminiClient сразу спрашивает эту. Пустое значение — без запасной модели.
+  fallback-model: ${AI_FALLBACK_MODEL:gemini-3.5-flash}
