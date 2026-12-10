@@ -191,8 +191,8 @@ public class SelfTripService {
         String schema = ROUTE_SCHEMA_TEMPLATE.formatted(params.days(), ids);
         String prompt = ROUTE_PROMPT + "\n" + languageRule(text);
         String userText = toJson(input);
-        // Чем больше дней, тем длиннее ответ: 3 дня ~5 с, 14 дней дольше. Ждём 8 с + 1 с на день, но не больше 20 с.
-        Duration timeout = Duration.ofSeconds(Math.min(8 + params.days(), 20));
+        // Чем больше дней, тем длиннее ответ: 3–7 дней ~3–5 с, 14 дней дольше. Ждём 6 с + 1 с на день, но не больше 18 с.
+        Duration timeout = Duration.ofSeconds(Math.min(6 + params.days(), 18));
         JsonNode json = gemini.generateJson(prompt, userText, schema, ROUTE_THINKING, timeout);
 
         // Модель иногда возвращает места, но с пустыми советами (note = ""). Переспрашиваем один раз, мимо кэша.

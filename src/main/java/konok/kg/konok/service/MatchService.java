@@ -43,8 +43,11 @@ public class MatchService {
     private static final int MAX_REASON_LENGTH = 500;
     /** Для ранжирования даём модели немного подумать: с MINIMAL она иногда возвращает пустые reason. */
     private static final String RANK_THINKING = "LOW";
-    /** Обычно ранжирование занимает 1,5–4 с. Дольше 9 с — модель «зависла», спрашиваем другую. */
-    private static final Duration RANK_TIMEOUT = Duration.ofSeconds(9);
+    /**
+     * Обычно ранжирование занимает 1,5–4 с. Дольше 7 с — модель «зависла»: спрашиваем ещё раз,
+     * повторный запрос часто отвечает за пару секунд.
+     */
+    private static final Duration RANK_TIMEOUT = Duration.ofSeconds(7);
 
     private static final String RANK_PROMPT = """
             Ты помогаешь туристу выбрать местного гида в Кыргызстане.
