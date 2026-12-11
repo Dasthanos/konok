@@ -41,6 +41,8 @@ import java.util.stream.Collectors;
  *
  * Если текст не о поездке по Кыргызстану («привет», «хочу в Париж»), маршрут не строим:
  * days пустой, в message подсказка, как описать поездку.
+ *
+ * Названия дней, советы и подсказки пишем на языке lang (ru / en / ky), который прислал фронт.
  */
 @Slf4j
 @Service
@@ -128,7 +130,7 @@ public class SelfTripService {
     private final PlaceRepository placeRepository;
     private final ObjectMapper objectMapper;
 
-    public SelfTripResponse build(String text) {
+    public SelfTripResponse build(String text, Lang lang) {
         long started = System.currentTimeMillis();
 
         // Шаг 1. Текст -> параметры
@@ -137,7 +139,7 @@ public class SelfTripService {
         if (!parsed.isTrip()) {
             log.info("self-trip: запрос не о поездке ({}), маршрут не строим ({} мс)", parsed.topic(),
                     System.currentTimeMillis() - started);
-            return new SelfTripResponse(params, List.of(), TripMessages.offTopicRoute(parsed.topic(), text));
+            return new SelfTripResponse(params, List.of(), TripMessages.offTopicRoute(parsed.topic(), lang));
         }
         if (params.days() > MAX_DAYS) {
             params = params.withDays(MAX_DAYS);
@@ -154,14 +156,14 @@ public class SelfTripService {
         boolean aiUsed = parsed.aiWorked(); // если AI упал на разборе, второй вызов не делаем
         if (aiUsed && !places.isEmpty()) {
             try {
-                days = routeWithAi(text, params, places);
+                days = routeWithAi(text, params, places, lang);
             } catch (AiException e) {
                 log.warn("self-trip: AI-маршрут не удался ({}), строим без AI", e.getMessage());
             }
         }
         if (days == null) {
             aiUsed = false;
-            days = routeWithoutAi(text, params, places, regions.isEmpty());
+            days = routeWithoutAi(params, places, regions.isEmpty(), lang);
         }
 
         log.info("self-trip: {} -> {} дн., {} мест, режим {}, {} мс", params, days.size(),
@@ -177,7 +179,7 @@ public class SelfTripService {
                               String description) {
     }
 
-    private List<TripDayDto> routeWithAi(String text, TripParams params, List<Place> places) {
+    private List<TripDayDto> routeWithAi(String text, TripParams params, List<Place> places, Lang lang) {
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("request", text);
         input.put("days", params.days());
@@ -189,7 +191,7 @@ public class SelfTripService {
 
         List<Long> ids = places.stream().map(Place::getId).toList();
         String schema = ROUTE_SCHEMA_TEMPLATE.formatted(params.days(), ids);
-        String prompt = ROUTE_PROMPT + "\n" + languageRule(text);
+        String prompt = ROUTE_PROMPT + "\n" + languageRule(lang);
         String userText = toJson(input);
         // Чем больше дней, тем длиннее ответ: 3–7 дней ~3–5 с, 14 дней дольше. Ждём 6 с + 1 с на день, но не больше 18 с.
         Duration timeout = Duration.ofSeconds(Math.min(6 + params.days(), 18));
@@ -217,9 +219,10 @@ public class SelfTripService {
                 }
                 stops.add(new TripStopDto(PlaceDto.from(place), cut(stop.path("note").asText(""), MAX_NOTE_LENGTH)));
             }
-            String title = cut(dayNode.path("title").asText(""), MAX_TITLE_LENGTH);
+            // День без мест — свободный: название ставим сами, чтобы оно точно было на языке lang
+            String title = stops.isEmpty() ? freeDayTitle(lang) : cut(dayNode.path("title").asText(""), MAX_TITLE_LENGTH);
             if (title == null) {
-                title = stops.isEmpty() ? freeDayTitle(text) : titleFromPlaces(stops);
+                title = titleFromPlaces(stops);
             }
             days.add(new TripDayDto(days.size() + 1, title, stops));
         }
@@ -229,7 +232,7 @@ public class SelfTripService {
         }
         // Если AI вернул меньше дней, чем просили, добавляем свободные
         while (days.size() < params.days()) {
-            days.add(new TripDayDto(days.size() + 1, freeDayTitle(text), List.of()));
+            days.add(new TripDayDto(days.size() + 1, freeDayTitle(lang), List.of()));
         }
         return days;
     }
@@ -245,11 +248,15 @@ public class SelfTripService {
         return true;
     }
 
-    private static String languageRule(String text) {
-        return TextLanguage.isRussian(text)
-                ? "Все title и note пиши на русском языке."
-                : "All title and note texts MUST be written in English, even though the place data is in Russian. "
-                  + "Write place names in Latin letters.";
+    private static String languageRule(Lang lang) {
+        return switch (lang) {
+            case RU -> "Все title и note пиши на русском языке, даже если запрос на другом языке.";
+            case EN -> "All title and note texts MUST be written in English, even though the place data is in Russian. "
+                       + "Write place names in Latin letters.";
+            case KY -> "Все title и note пиши на кыргызском языке (кыргыз тилинде), даже если запрос и данные мест "
+                       + "на русском. Не вставляй русские слова, переводи их: озеро — көл, ущелье — капчыгай, "
+                       + "водопад — шаркыратма, юрта — боз үй, Иссык-Куль — Ысык-Көл. Не путай кыргызский с казахским.";
+        };
     }
 
     // ---------- Запасной режим ----------
@@ -258,7 +265,7 @@ public class SelfTripService {
      * Без AI: места названных областей (если не названа ни одна — область, где больше всего мест под интересы),
      * берём до 3 мест на день, сначала подходящие под интересы, и выстраиваем их в цепочку по карте.
      */
-    private List<TripDayDto> routeWithoutAi(String text, TripParams params, List<Place> places, boolean anyRegion) {
+    private List<TripDayDto> routeWithoutAi(TripParams params, List<Place> places, boolean anyRegion, Lang lang) {
         List<Place> pool = anyRegion ? bestRegionPlaces(places, params.interests()) : places;
 
         int limit = Math.min(pool.size(), params.days() * FALLBACK_PLACES_PER_DAY);
@@ -275,7 +282,7 @@ public class SelfTripService {
             List<TripStopDto> stops = chosen.subList(i * chosen.size() / d, (i + 1) * chosen.size() / d).stream()
                     .map(p -> new TripStopDto(PlaceDto.from(p), null))
                     .toList();
-            String title = stops.isEmpty() ? freeDayTitle(text) : titleFromPlaces(stops);
+            String title = stops.isEmpty() ? freeDayTitle(lang) : titleFromPlaces(stops);
             days.add(new TripDayDto(i + 1, title, stops));
         }
         return days;
@@ -328,8 +335,12 @@ public class SelfTripService {
         return stops.stream().limit(2).map(s -> s.place().name()).collect(Collectors.joining(" · "));
     }
 
-    private static String freeDayTitle(String text) {
-        return TextLanguage.isRussian(text) ? "Свободный день" : "Free day";
+    private static String freeDayTitle(Lang lang) {
+        return switch (lang) {
+            case RU -> "Свободный день";
+            case EN -> "Free day";
+            case KY -> "Эркин күн";
+        };
     }
 
     /** Пустая строка -> null, длинная обрезается. */

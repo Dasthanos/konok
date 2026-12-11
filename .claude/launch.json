@@ -46,6 +46,19 @@
         "-Dspring-boot.run.useTestClasspath=true"
       ],
       "port": 8080
+    },
+    {
+      "name": "konok-api-h2-ai",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "DB_URL=jdbc:h2:mem:konok;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
+        "DB_USERNAME=sa",
+        "DB_PASSWORD=",
+        "./mvnw",
+        "spring-boot:run",
+        "-Dspring-boot.run.useTestClasspath=true"
+      ],
+      "port": 8080
     }
   ]
 }

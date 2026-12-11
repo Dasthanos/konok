@@ -32,6 +32,7 @@ import java.util.Map;
  * Шаг 1 делает TripParamsParser (общий с маршрутом /api/self-trip). Если текст не о поездке
  * по Кыргызстану («привет», «хочу в Париж»), гидов не ищем и отвечаем подсказкой в message.
  * Если AI недоступен, работает запасной режим: разбор регулярками и сортировка по интересам и рейтингу.
+ * Объяснения и подсказки пишем на языке lang (ru / en / ky), который прислал фронт.
  * Транзакцию не держим: гиды грузятся одним запросом, а AI отвечает секунды.
  */
 @Slf4j
@@ -93,7 +94,7 @@ public class MatchService {
     private final GuideProfileRepository guideRepository;
     private final ObjectMapper objectMapper;
 
-    public MatchResponse match(String text) {
+    public MatchResponse match(String text, Lang lang) {
         long started = System.currentTimeMillis();
 
         // Шаг 1. Текст -> параметры (AI или регулярки)
@@ -103,28 +104,28 @@ public class MatchService {
         if (!parsed.isTrip()) {
             log.info("match: запрос не о поездке ({}), гидов не ищем ({} мс)", parsed.topic(),
                     System.currentTimeMillis() - started);
-            return new MatchResponse(params, List.of(), TripMessages.offTopicMatch(parsed.topic(), text));
+            return new MatchResponse(params, List.of(), TripMessages.offTopicMatch(parsed.topic(), lang));
         }
 
         // Шаг 2. SQL-фильтр по бюджету и области
         List<GuideDto> candidates = findCandidates(params, parsed.regions());
         if (candidates.isEmpty()) {
             log.info("match: {} -> гидов нет ({} мс)", params, System.currentTimeMillis() - started);
-            return new MatchResponse(params, List.of(), TripMessages.noGuides(text));
+            return new MatchResponse(params, List.of(), TripMessages.noGuides(lang));
         }
 
         // Шаг 3. Ранжирование и объяснения
         List<MatchedGuideDto> ranked = null;
         if (aiAvailable) {
             try {
-                ranked = rankWithAi(text, params, candidates);
+                ranked = rankWithAi(text, params, candidates, lang);
             } catch (AiException e) {
                 log.warn("match: AI-ранжирование не удалось ({}), сортируем без AI", e.getMessage());
                 aiAvailable = false;
             }
         }
         if (ranked == null) {
-            ranked = rankWithoutAi(params, candidates);
+            ranked = rankWithoutAi(params, candidates, lang);
         }
 
         log.info("match: {} -> {} гидов, режим {}, {} мс",
@@ -153,7 +154,7 @@ public class MatchService {
                               int pricePerDay, int totalPrice, double rating, int reviewsCount, String description) {
     }
 
-    private List<MatchedGuideDto> rankWithAi(String text, TripParams params, List<GuideDto> candidates) {
+    private List<MatchedGuideDto> rankWithAi(String text, TripParams params, List<GuideDto> candidates, Lang lang) {
         Map<String, Object> input = new LinkedHashMap<>();
         input.put("request", text);
         input.put("params", params);
@@ -163,7 +164,7 @@ public class MatchService {
                 .toList());
 
         List<Long> ids = candidates.stream().map(GuideDto::id).toList();
-        String prompt = RANK_PROMPT + "\n" + languageRule(text);
+        String prompt = RANK_PROMPT + "\n" + languageRule(lang);
         String userText = toJson(input);
         String schema = RANK_SCHEMA_TEMPLATE.formatted(ids);
         JsonNode json = gemini.generateJson(prompt, userText, schema, RANK_THINKING, RANK_TIMEOUT);
@@ -186,7 +187,7 @@ public class MatchService {
             }
             String reason = item.path("reason").asText("").strip();
             if (reason.isEmpty()) {
-                reason = templateReason(guide, params);
+                reason = templateReason(guide, params, lang);
             } else if (reason.length() > MAX_REASON_LENGTH) {
                 reason = reason.substring(0, MAX_REASON_LENGTH) + "…";
             }
@@ -196,7 +197,7 @@ public class MatchService {
         // Если AI кого-то пропустил, всё равно показываем, в конце списка
         if (!left.isEmpty()) {
             log.info("match: AI пропустил гидов {}, добавляем их в конец", left.keySet());
-            left.values().forEach(g -> result.add(matched(g, params, templateReason(g, params))));
+            left.values().forEach(g -> result.add(matched(g, params, templateReason(g, params, lang))));
         }
         return result;
     }
@@ -212,40 +213,47 @@ public class MatchService {
 
     /**
      * Правило языка для объяснений. Описания гидов на русском, и на расплывчатое
-     * «пиши на языке запроса» модель иногда отвечает по-русски на английский текст.
-     * Поэтому называем язык прямо: есть кириллица — русский, нет — английский.
+     * «пиши на языке запроса» модель часто отвечает по-русски. Поэтому называем язык прямо.
      */
-    private static String languageRule(String text) {
-        return TextLanguage.isRussian(text)
-                ? "Все reason пиши на русском языке."
-                : "All reason texts MUST be written in English, even though the guide data is in Russian. "
-                  + "Write guide names in Latin letters.";
+    private static String languageRule(Lang lang) {
+        return switch (lang) {
+            case RU -> "Все reason пиши на русском языке, даже если запрос на другом языке.";
+            case EN -> "All reason texts MUST be written in English, even though the guide data is in Russian. "
+                       + "Write guide names in Latin letters.";
+            case KY -> "Все reason пиши на кыргызском языке (кыргыз тилинде), даже если запрос и данные гидов "
+                       + "на русском. Не вставляй русские слова, переводи их: юрта — боз үй, конный тур — атчан тур, "
+                       + "поход — жөө жүрүш, кочевники — көчмөндөр. Не путай кыргызский с казахским.";
+        };
     }
 
     /** Запасной режим: сначала больше совпавших интересов, потом выше рейтинг. */
-    private List<MatchedGuideDto> rankWithoutAi(TripParams params, List<GuideDto> candidates) {
+    private List<MatchedGuideDto> rankWithoutAi(TripParams params, List<GuideDto> candidates, Lang lang) {
         return candidates.stream()
                 .sorted(Comparator.comparingInt((GuideDto g) -> matchedInterests(g, params).size()).reversed()
                         .thenComparing(Comparator.comparingDouble(GuideDto::rating).reversed()))
-                .map(g -> matched(g, params, templateReason(g, params)))
+                .map(g -> matched(g, params, templateReason(g, params, lang)))
                 .toList();
     }
 
-    /** Объяснение по шаблону, когда AI не помог. */
-    private static String templateReason(GuideDto g, TripParams params) {
+    /** Объяснение по шаблону, когда AI не помог. На том же языке, на котором писал бы AI. */
+    private static String templateReason(GuideDto g, TripParams params, Lang lang) {
         List<String> common = matchedInterests(g, params);
-        StringBuilder sb = new StringBuilder();
-        if (!common.isEmpty()) {
-            sb.append("Совпадает с вашими интересами: ").append(Interests.labels(common)).append(". ");
-        } else {
-            sb.append("Специализация: ").append(Interests.labels(g.specialties())).append(". ");
-        }
-        sb.append("Рейтинг ").append(g.rating()).append(" (отзывов: ").append(g.reviewsCount()).append("). ");
-        sb.append(params.days()).append(" дн. — $").append(g.pricePerDay() * params.days());
-        if (params.budget() != null) {
-            sb.append(", в рамках бюджета $").append(params.budget());
-        }
-        return sb.append('.').toString();
+        String interests = Interests.labels(common.isEmpty() ? g.specialties() : common, lang);
+        int days = params.days();
+        int total = g.pricePerDay() * days;
+        Integer budget = params.budget();
+        return switch (lang) {
+            case RU -> (common.isEmpty() ? "Специализация: " : "Совпадает с вашими интересами: ") + interests + ". "
+                    + "Рейтинг " + g.rating() + " (отзывов: " + g.reviewsCount() + "). "
+                    + days + " дн. — $" + total + (budget == null ? "" : ", в рамках бюджета $" + budget) + ".";
+            case EN -> (common.isEmpty() ? "Specialties: " : "Matches your interests: ") + interests + ". "
+                    + "Rating " + g.rating() + " (" + g.reviewsCount() + (g.reviewsCount() == 1 ? " review). " : " reviews). ")
+                    + days + (days == 1 ? " day" : " days") + " — $" + total
+                    + (budget == null ? "" : ", within your $" + budget + " budget") + ".";
+            case KY -> (common.isEmpty() ? "Адистиги: " : "Кызыкчылыктарыңызга туура келет: ") + interests + ". "
+                    + "Рейтинги " + g.rating() + " (" + g.reviewsCount() + " пикир). "
+                    + days + " күн — $" + total + (budget == null ? "" : ", $" + budget + " бюджетке батат") + ".";
+        };
     }
 
     private static List<String> matchedInterests(GuideDto g, TripParams params) {

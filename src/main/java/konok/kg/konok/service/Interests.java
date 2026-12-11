@@ -7,7 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
-/** Коды интересов (они же специализации гидов) и их русские названия для текстов-объяснений. */
+/** Коды интересов (они же специализации гидов) и их названия для текстов-объяснений: по-русски, по-английски и по-кыргызски. */
 public final class Interests {
 
     public static final Map<String, String> LABELS;
@@ -29,6 +29,18 @@ public final class Interests {
         LABELS = Collections.unmodifiableMap(m);
     }
 
+    private static final Map<String, String> LABELS_EN = Map.ofEntries(
+            Map.entry("horses", "horse riding"), Map.entry("yurts", "yurts"), Map.entry("trekking", "trekking"),
+            Map.entry("lakes", "lakes"), Map.entry("mountains", "mountains"), Map.entry("culture", "culture"),
+            Map.entry("history", "history"), Map.entry("food", "local food"), Map.entry("photo", "photography"),
+            Map.entry("eagle_hunting", "eagle hunting"), Map.entry("jeep", "jeep tours"), Map.entry("ski", "skiing"));
+
+    private static final Map<String, String> LABELS_KY = Map.ofEntries(
+            Map.entry("horses", "атчан турлар"), Map.entry("yurts", "боз үйлөр"), Map.entry("trekking", "треккинг"),
+            Map.entry("lakes", "көлдөр"), Map.entry("mountains", "тоолор"), Map.entry("culture", "маданият"),
+            Map.entry("history", "тарых"), Map.entry("food", "улуттук тамак-аш"), Map.entry("photo", "сүрөткө тартуу"),
+            Map.entry("eagle_hunting", "бүркүтчүлүк"), Map.entry("jeep", "джип-турлар"), Map.entry("ski", "лыжа тебүү"));
+
     private Interests() {
     }
 
@@ -46,6 +58,16 @@ public final class Interests {
 
     /** ["horses", "yurts"] -> "конные туры, юрты" */
     public static String labels(List<String> codes) {
-        return codes.stream().map(c -> LABELS.getOrDefault(c, c)).collect(Collectors.joining(", "));
+        return labels(codes, Lang.RU);
+    }
+
+    /** ["horses", "yurts"] + EN -> "horse riding, yurts" */
+    public static String labels(List<String> codes, Lang lang) {
+        Map<String, String> names = switch (lang) {
+            case RU -> LABELS;
+            case EN -> LABELS_EN;
+            case KY -> LABELS_KY;
+        };
+        return codes.stream().map(c -> names.getOrDefault(c, c)).collect(Collectors.joining(", "));
     }
 }
