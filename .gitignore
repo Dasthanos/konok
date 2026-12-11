@@ -34,3 +34,6 @@ build/
 
 ### Secrets ###
 .env
+
+### Claude Code (локальные настройки запуска) ###
+.claude/
