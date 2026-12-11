@@ -15,7 +15,8 @@ import java.util.regex.Pattern;
 /**
  * Запасной разбор запроса БЕЗ AI: регулярные выражения и словарь мест.
  * Работает, когда Gemini недоступен (нет ключа, лимит 429, таймаут), чтобы демо не падало.
- * Понимает русский и английский: «5 дней», «неделя», «$600», «600 долларов», «Каракол» → ISSYK_KUL.
+ * Понимает русский и английский: «5 дней», «неделя», «$600», «600 долларов», «Каракол» → ISSYK_KUL,
+ * и основные кыргызские слова: «5 күн», «ат минүү», «боз үй», «Ысык-Көл».
  */
 @Component
 public class FallbackParser {
@@ -23,8 +24,8 @@ public class FallbackParser {
     // UNICODE_CHARACTER_CLASS нужен, чтобы \b и \w работали с кириллицей
     private static final int FLAGS = Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE | Pattern.UNICODE_CHARACTER_CLASS;
 
-    /** «5 дней», «3 дня», «7-дневный», «4 days». (?<!\\d): из «100 дней» не вырезать «00 дней». */
-    private static final Pattern DAYS = Pattern.compile("(?<!\\d)(\\d{1,3})\\s*-?\\s*(?:дн|день|сут|day)", FLAGS);
+    /** «5 дней», «3 дня», «7-дневный», «4 days», «5 күн». (?<!\\d): из «100 дней» не вырезать «00 дней». */
+    private static final Pattern DAYS = Pattern.compile("(?<!\\d)(\\d{1,3})\\s*-?\\s*(?:дн|день|сут|day|күн)", FLAGS);
     /** «выходные», «на выходных», «weekend» = 2 дня */
     private static final Pattern WEEKEND = Pattern.compile("выходн|weekend", FLAGS);
     /** «неделя», «2 недели», «a week», но не «weekend» */
@@ -33,14 +34,14 @@ public class FallbackParser {
     private static final Pattern BUDGET_DOLLAR_FIRST = Pattern.compile("\\$\\s*(\\d+(?:[ ,]\\d{3})*)", FLAGS);
     /** «600$», «600 долларов», «600 usd», «600 dollars», «600 баксов» */
     private static final Pattern BUDGET_DOLLAR_AFTER = Pattern.compile("(\\d+(?:[ ,]\\d{3})*)\\s*(?:\\$|usd|долл|dollar|бакс)", FLAGS);
-    /** Что идёт сразу после суммы, если она за день: «$80 в день», «80$/сутки», «50 долларов за день», «$60 a day». */
-    private static final Pattern PER_DAY_AFTER = Pattern.compile("^\\w*\\s*(?:/|в|за|per|a|each)?\\s*(?:день|дня|сутк|сут|day|daily|night|ноч)", FLAGS);
+    /** Что идёт сразу после суммы, если она за день: «$80 в день», «80$/сутки», «50 долларов за день», «$60 a day», «$80 күнүнө». */
+    private static final Pattern PER_DAY_AFTER = Pattern.compile("^\\w*\\s*(?:/|в|за|per|a|each)?\\s*(?:день|дня|сутк|сут|day|daily|night|ноч|күн)", FLAGS);
     /** Больше такой суммы бюджет не считаем (как и в разборе через AI). */
     private static final int MAX_BUDGET = 1_000_000;
     private static final int MAX_DAYS = 30;
     /** Слова, по которым понятно, что текст о поездке, даже если в нём нет ни сроков, ни мест. */
     private static final Pattern TRIP_WORDS = words("тур|поезд|путеше|отдох|отдых|гид|маршрут|экскурс|съезд|поехат|едем|"
-            + "каникул|отпуск|кыргыз|киргиз|trip|tour|travel|guide|vacation|holiday|visit|route|kyrgyz");
+            + "каникул|отпуск|кыргыз|киргиз|саякат|сапар|эс\\s*ал|trip|tour|travel|guide|vacation|holiday|visit|route|kyrgyz");
 
     /** Области и города/места в них. \b — начало слова, чтобы «ош» не находилось внутри «хорошо». */
     private static final Map<Region, Pattern> REGIONS = new LinkedHashMap<>();
@@ -48,24 +49,26 @@ public class FallbackParser {
     private static final Map<String, Pattern> INTERESTS = new LinkedHashMap<>();
 
     static {
-        REGIONS.put(Region.ISSYK_KUL, words("иссык|issyk|ысык|каракол|karakol|чолпон|cholpon|джети|jeti|бостери|bosteri|барскаун|barskoon|сказк|skazka|тамга|tamga"));
-        REGIONS.put(Region.NARYN, words("нарын|naryn|сон[- ]?кул|son[- ]?kul|song[- ]?kol|кочкор|kochkor|таш[- ]?рабат|tash[- ]?rabat"));
-        REGIONS.put(Region.CHUY, words("бишкек|bishkek|чуй|чуйск|chui|chuy|ала[- ]?арч|ala[- ]?arch|бурана|burana|кегети|kegeti"));
+        REGIONS.put(Region.ISSYK_KUL, words("иссык|issyk|ысык|каракол|karakol|чолпон|cholpon|джети|jeti|жети[- ]?өгүз|бостери|bosteri|барскаун|barskoon|сказк|skazka|тамга|tamga"));
+        REGIONS.put(Region.NARYN, words("нарын|naryn|сон[- ]?кул|son[- ]?kul|song[- ]?kol|соң[- ]?көл|кочкор|kochkor|таш[- ]?рабат|tash[- ]?rabat"));
+        REGIONS.put(Region.CHUY, words("бишкек|bishkek|чуй|чуйск|чүй|chui|chuy|ала[- ]?арч|ala[- ]?arch|бурана|burana|кегети|kegeti"));
         REGIONS.put(Region.TALAS, words("талас|talas"));
-        REGIONS.put(Region.JALAL_ABAD, words("джалал|жалал|jalal|арсланбоб|arslanbob|сары[- ]?челек|sary[- ]?chelek"));
+        REGIONS.put(Region.JALAL_ABAD, words("джалал|жалал|jalal|арсланбоб|арстанбап|arslanbob|сары[- ]?челек|sary[- ]?chelek"));
         REGIONS.put(Region.OSH, Pattern.compile("\\b(?:ош|оше|ошск\\w*|osh|сулайман|sulayman|узген|uzgen|алай|alay)\\b", FLAGS));
         REGIONS.put(Region.BATKEN, words("баткен|batken"));
 
-        INTERESTS.put("horses", words("лошад|конн|кони|коня|конях|верхом|верхов|horse|riding"));
-        INTERESTS.put("yurts", words("юрт|yurt"));
-        INTERESTS.put("trekking", words("трек|поход|пеш|hik|trek|trail"));
-        INTERESTS.put("lakes", words("озер|озёр|lake"));
-        INTERESTS.put("mountains", words("горы|горах|горам|горн|перевал|ледник|пик|mountain|glacier|peak"));
-        INTERESTS.put("culture", words("культур|традиц|кочев|ремесл|culture|tradition|nomad"));
-        INTERESTS.put("history", words("истор|древн|петроглиф|караван|шелков|history|histor|ancient|silk"));
-        INTERESTS.put("food", words("еда|кухн|бешбармак|плов|кумыс|food|cuisine|kumis"));
-        INTERESTS.put("photo", words("фото|снимк|photo"));
-        INTERESTS.put("eagle_hunting", words("беркут|орл|соколин|охот|eagle|falcon"));
+        INTERESTS.put("horses", words("лошад|конн|кони|коня|конях|верхом|верхов|horse|riding|атчан|аттар|ат\\s+мин"));
+        INTERESTS.put("yurts", words("юрт|yurt|боз\\s*үй"));
+        INTERESTS.put("trekking", words("трек|поход|пеш|hik|trek|trail|жөө"));
+        // «көл» и «тоо» после дефиса — часть названия («Ысык-Көл», «Сулайман-Тоо»), а не интерес
+        INTERESTS.put("lakes", Pattern.compile("\\b(?:озер|озёр|lake)|(?<!-)\\bкөл", FLAGS));
+        INTERESTS.put("mountains", Pattern.compile(
+                "\\b(?:горы|горах|горам|горн|перевал|ледник|пик|mountain|glacier|peak)|(?<!-)\\bтоо", FLAGS));
+        INTERESTS.put("culture", words("культур|традиц|кочев|ремесл|culture|tradition|nomad|маданият|салт|көчмөн"));
+        INTERESTS.put("history", words("истор|древн|петроглиф|караван|шелков|history|histor|ancient|silk|тарых|байыркы"));
+        INTERESTS.put("food", words("еда|кухн|бешбармак|плов|кумыс|food|cuisine|kumis|тамак|кымыз"));
+        INTERESTS.put("photo", words("фото|снимк|photo|сүрөткө|сүрөт\\s+тарт"));
+        INTERESTS.put("eagle_hunting", words("беркут|орл|соколин|охот|eagle|falcon|бүркүт|мүнүшкөр"));
         INTERESTS.put("jeep", words("джип|внедорож|jeep|4x4|off-?road"));
         INTERESTS.put("ski", words("лыж|сноуборд|ski|snowboard"));
     }

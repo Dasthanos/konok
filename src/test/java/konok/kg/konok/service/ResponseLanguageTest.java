@@ -54,6 +54,17 @@ class ResponseLanguageTest {
                 .allSatisfy(d -> assertThat(d.title()).isEqualTo("Эркин күн"));
     }
 
+    @Test
+    void kyrgyzExampleWorksWithoutLangAndWithoutAi() {
+        String text = "5 күн, ат минүү, боз үйлөр, $600, Нарын";
+        MatchResponse r = matchService.match(text, Lang.of(null, text));
+
+        assertThat(r.params().days()).isEqualTo(5);
+        assertThat(r.guides().get(0).reason())
+                .startsWith("Кызыкчылыктарыңызга туура келет: атчан турлар, боз үйлөр.")
+                .endsWith("5 күн — $400, $600 бюджетке батат.");
+    }
+
     private String firstReason(String text, Lang lang) {
         return matchService.match(text, lang).guides().get(0).reason();
     }

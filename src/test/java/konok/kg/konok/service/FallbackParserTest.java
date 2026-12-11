@@ -107,4 +107,34 @@ class FallbackParserTest {
         assertThat(parser.parseDetailed("Hello! I want to visit Kyrgyzstan").looksLikeTrip()).isTrue();
         assertThat(parser.parseDetailed("Нарын").looksLikeTrip()).isTrue();
     }
+
+    @Test
+    void understandsKyrgyzExamplesFromTheSite() {
+        TripParams p = parser.parse("5 күн, ат минүү, боз үйлөр, $600, Нарын");
+
+        assertThat(p.days()).isEqualTo(5);
+        assertThat(p.budget()).isEqualTo(600);
+        assertThat(p.region()).isEqualTo(Region.NARYN);
+        assertThat(p.interests()).containsExactly("horses", "yurts");
+
+        TripParams lake = parser.parse("Ысык-Көлдө 3 күн, каньондор жана көл");
+        assertThat(lake.days()).isEqualTo(3);
+        assertThat(lake.region()).isEqualTo(Region.ISSYK_KUL);
+        assertThat(lake.interests()).containsExactly("lakes");
+    }
+
+    @Test
+    void kyrgyzPlaceNamesAreRegionsNotInterests() {
+        assertThat(parser.parse("Ысык-Көлгө 5 күн, ат минүү").interests()).containsExactly("horses");
+        assertThat(parser.parse("Соң-Көл, 3 күн").region()).isEqualTo(Region.NARYN);
+        assertThat(parser.parse("Сулайман-Тоо").interests()).isEmpty();
+    }
+
+    @Test
+    void kyrgyzBudgetPerDay() {
+        FallbackParser.Details d = parser.parseDetailed("Нарын, $80 күнүнө");
+
+        assertThat(d.budgetPerDay()).isEqualTo(80);
+        assertThat(d.params().budget()).isNull();
+    }
 }
