@@ -173,5 +173,5 @@ DB_URL='jdbc:h2:mem:konok;MODE=PostgreSQL;DB_CLOSE_DELAY=-1' DB_USERNAME=sa DB_P
 
 ## Команда
 
-- **Дастан** — бэкенд: Spring Boot, AI, маалымат базасы, деплой.
+- **Дастан Талантбеков** — бэкенд: Spring Boot, AI, маалымат базасы, деплой.
 - **Ассоль Омуркулова** — фронтенд: React + TypeScript, Lovable'да жасалган, Vercel'ге деплой.
