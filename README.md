@@ -172,4 +172,4 @@ DB_URL='jdbc:h2:mem:konok;MODE=PostgreSQL;DB_CLOSE_DELAY=-1' DB_USERNAME=sa DB_P
 ## Команда
 
 - **Дастан** — бэкенд: Spring Boot, AI, база, деплой.
-- **Фронтенд** — React + TypeScript в Lovable, деплой на Vercel.
+- **Ассоль Омуркулова** — фронтенд: React + TypeScript в Lovable, деплой на Vercel.
