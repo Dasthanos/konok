@@ -14,6 +14,8 @@ Konok понимает запрос, находит местных гидов, �
 | Сайт | https://konok-frontend.vercel.app |
 | API | https://konok-api.onrender.com |
 | Swagger (все эндпоинты) | https://konok-api.onrender.com/swagger-ui.html |
+| Код бэкенда (этот репозиторий) | https://github.com/Dasthanos/konok |
+| Код фронтенда | https://github.com/5a11yy/konok-frontend |
 
 > Бесплатный Render засыпает после 15 минут простоя: первый запрос может идти до минуты, дальше всё быстро.
 
