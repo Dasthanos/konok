@@ -5,7 +5,7 @@ import org.springframework.web.servlet.config.annotation.CorsRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
- * Разрешаем фронтенду (Lovable, любой домен) обращаться к нашему API из браузера.
+ * Разрешаем клиентам с любого домена обращаться к нашему API из браузера.
  * Без этого браузер заблокирует запросы с другого домена (ошибка CORS).
  */
 @Configuration

@@ -3,7 +3,7 @@ package konok.kg.konok.dto;
 import konok.kg.konok.entity.Place;
 import konok.kg.konok.entity.Region;
 
-/** Место в ответе API. promoted = true: фронт показывает бейдж «Рекомендуем». */
+/** Место в ответе API. promoted = true: место помечается «Рекомендуем» (реклама). */
 public record PlaceDto(
         Long id,
         String name,

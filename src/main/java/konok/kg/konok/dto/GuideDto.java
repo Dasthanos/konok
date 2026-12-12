@@ -8,7 +8,7 @@ import java.util.List;
 
 /**
  * Гид в ответе API.
- * id = id профиля гида (его фронт передаёт как guideId в бронь), userId = id пользователя.
+ * id = id профиля гида (его клиент передаёт как guideId в бронь), userId = id пользователя.
  * phone заполнен только в кабинете гида (/api/guides/me), в публичных списках он null.
  */
 public record GuideDto(

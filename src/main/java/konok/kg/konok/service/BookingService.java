@@ -57,7 +57,7 @@ public class BookingService {
         GuideProfile guide = guideRepository.findById(request.guideId())
                 .orElseThrow(() -> ApiException.notFound("Гид не найден"));
 
-        // Цену считает сервер, а не фронт: так её нельзя подменить в запросе
+        // Цену считает сервер, а не клиент: так её нельзя подменить в запросе
         int totalPrice = guide.getPricePerDay() * request.days();
         int commission = (int) Math.round(totalPrice * COMMISSION_RATE);
 

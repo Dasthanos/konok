@@ -3,6 +3,5 @@
 # Лишнее для сборки
 .git
 .idea
-.claude
 target
 *.iml
